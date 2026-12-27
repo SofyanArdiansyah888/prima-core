@@ -52,7 +52,7 @@ class CustomerOrderController extends Controller
             ->paginate(20);
 
         foreach ($orders->getCollection() as $orderItem) {
-            if ($orderItem->payment_method === 'MIDTRANS' && $orderItem->payment_status === 'PENDING') {
+            if ($midtrans->shouldSyncPending($orderItem)) {
                 $midtrans->checkPaymentStatus($orderItem);
             }
         }
@@ -79,7 +79,7 @@ class CustomerOrderController extends Controller
     {
         $this->owned($request, $order);
 
-        if ($order->payment_method === 'MIDTRANS' && $order->payment_status === 'PENDING') {
+        if ($midtrans->shouldSyncPending($order)) {
             $order = $midtrans->checkPaymentStatus($order);
         }
 
@@ -102,7 +102,7 @@ class CustomerOrderController extends Controller
     {
         $this->owned($request, $order);
 
-        $order = $midtrans->checkPaymentStatus($order);
+        $order = $midtrans->checkPaymentStatus($order, allowCandidateProbe: true);
         $order->load([
             'batchingPlant:id,code,name,phone,whatsapp',
             'items.product:id,uuid,code,name,unit,category',

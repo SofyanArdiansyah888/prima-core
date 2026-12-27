@@ -118,7 +118,7 @@ export default function SelectAddressPage() {
           </div>
         </div>
 
-        {/* Interactive Leaflet Map Canvas */}
+        {/* Interactive Google Maps Canvas */}
         <Card className="p-3.5 border border-slate-200/90 shadow-xs space-y-3">
           <div className="flex items-center justify-between pb-1">
             <div className="flex items-center gap-1.5">

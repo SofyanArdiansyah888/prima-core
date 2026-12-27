@@ -1,24 +1,22 @@
 import { useEffect, useRef, useState, useMemo } from 'react';
-import L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
 import {
-    Factory,
     MapPin,
     Truck,
-    Layers,
-    Navigation,
     ZoomIn,
     ZoomOut,
     RotateCcw,
     Eye,
-    Scale,
     Phone,
     Activity,
-    SlidersHorizontal,
-    Sparkles
+    AlertTriangle,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Link } from '@inertiajs/react';
+import {
+    createHtmlOverlayMarker,
+    loadGoogleMaps,
+    type HtmlOverlayMarkerHandle,
+} from '@/lib/google-maps';
 
 type Plant = {
     id: number;
@@ -59,6 +57,47 @@ type DeliveryItem = {
 
 type MapTheme = 'grey' | 'dark' | 'standard';
 
+const DEFAULT_CENTER: google.maps.LatLngLiteral = { lat: -4.95, lng: 119.55 };
+const DEFAULT_ZOOM = 10;
+
+const MAP_STYLES: Record<MapTheme, google.maps.MapTypeStyle[]> = {
+    grey: [
+        { elementType: 'geometry', stylers: [{ color: '#f1f5f9' }] },
+        { elementType: 'labels.icon', stylers: [{ visibility: 'off' }] },
+        { elementType: 'labels.text.fill', stylers: [{ color: '#475569' }] },
+        { elementType: 'labels.text.stroke', stylers: [{ color: '#f8fafc' }] },
+        { featureType: 'administrative.land_parcel', elementType: 'labels.text.fill', stylers: [{ color: '#94a3b8' }] },
+        { featureType: 'poi', elementType: 'geometry', stylers: [{ color: '#e2e8f0' }] },
+        { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#dce6df' }] },
+        { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#ffffff' }] },
+        { featureType: 'road.arterial', elementType: 'labels.text.fill', stylers: [{ color: '#64748b' }] },
+        { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#cbd5e1' }] },
+        { featureType: 'road.highway', elementType: 'labels.text.fill', stylers: [{ color: '#475569' }] },
+        { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#cbd5e1' }] },
+        { featureType: 'water', elementType: 'labels.text.fill', stylers: [{ color: '#64748b' }] },
+    ],
+    dark: [
+        { elementType: 'geometry', stylers: [{ color: '#0f172a' }] },
+        { elementType: 'labels.text.stroke', stylers: [{ color: '#0f172a' }] },
+        { elementType: 'labels.text.fill', stylers: [{ color: '#94a3b8' }] },
+        { featureType: 'administrative.locality', elementType: 'labels.text.fill', stylers: [{ color: '#e2e8f0' }] },
+        { featureType: 'poi', elementType: 'labels.text.fill', stylers: [{ color: '#64748b' }] },
+        { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#132a24' }] },
+        { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#1e293b' }] },
+        { featureType: 'road', elementType: 'geometry.stroke', stylers: [{ color: '#334155' }] },
+        { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#334155' }] },
+        { featureType: 'road.highway', elementType: 'geometry.stroke', stylers: [{ color: '#475569' }] },
+        { featureType: 'road.highway', elementType: 'labels.text.fill', stylers: [{ color: '#f8fafc' }] },
+        { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#020617' }] },
+        { featureType: 'water', elementType: 'labels.text.fill', stylers: [{ color: '#475569' }] },
+    ],
+    standard: [],
+};
+
+function escapeHtml(value: string): string {
+    return value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] ?? ch);
+}
+
 export function DeliveryMap({
     plants,
     deliveries,
@@ -67,18 +106,17 @@ export function DeliveryMap({
     deliveries: DeliveryItem[];
 }) {
     const mapContainerRef = useRef<HTMLDivElement>(null);
-    const mapInstanceRef = useRef<L.Map | null>(null);
+    const mapInstanceRef = useRef<google.maps.Map | null>(null);
+    const overlaysRef = useRef<HtmlOverlayMarkerHandle[]>([]);
+    const polylinesRef = useRef<google.maps.Polyline[]>([]);
 
+    const [mapReady, setMapReady] = useState(false);
+    const [mapError, setMapError] = useState<string | null>(null);
     const [mapTheme, setMapTheme] = useState<MapTheme>('grey');
     const [filterType, setFilterType] = useState<'all' | 'plants' | 'deliveries'>('all');
     const [selectedItem, setSelectedItem] = useState<DeliveryItem | null>(null);
     const [selectedPlant, setSelectedPlant] = useState<Plant | null>(null);
 
-    // Initial center: Sulawesi Selatan corridor (Pangkep - Maros - Makassar)
-    const defaultCenter: [number, number] = [-4.95, 119.55];
-    const defaultZoom = 10;
-
-    // Calculate live stats
     const totalVolumeInTransit = useMemo(() => {
         return deliveries.reduce((sum, d) => sum + (Number(d.quantity) || 0), 0);
     }, [deliveries]);
@@ -88,42 +126,57 @@ export function DeliveryMap({
         return uniqueTrucks.size;
     }, [deliveries]);
 
-    // Initialize Standard OpenStreetMap (100% Free & No API Key)
+    // Initialize Google Map
     useEffect(() => {
-        if (!mapContainerRef.current) return;
+        let cancelled = false;
 
-        if (!mapInstanceRef.current) {
-            const map = L.map(mapContainerRef.current, {
-                center: defaultCenter,
-                zoom: defaultZoom,
-                zoomControl: false,
-                attributionControl: false,
+        loadGoogleMaps()
+            .then(({ Map }) => {
+                if (cancelled || !mapContainerRef.current || mapInstanceRef.current) return;
+
+                const map = new Map(mapContainerRef.current, {
+                    center: DEFAULT_CENTER,
+                    zoom: DEFAULT_ZOOM,
+                    disableDefaultUI: true,
+                    gestureHandling: 'greedy',
+                    styles: MAP_STYLES[mapTheme],
+                });
+
+                mapInstanceRef.current = map;
+                setMapReady(true);
+                setMapError(null);
+            })
+            .catch((err: unknown) => {
+                if (cancelled) return;
+                setMapError(err instanceof Error ? err.message : 'Gagal memuat Google Maps.');
             });
 
-            L.control.attribution({ position: 'bottomright', prefix: false }).addTo(map);
-
-            // Official Free OpenStreetMap Tile Layer
-            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-                maxZoom: 19,
-                subdomains: ['a', 'b', 'c'],
-                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-            }).addTo(map);
-
-            mapInstanceRef.current = map;
-        }
+        return () => {
+            cancelled = true;
+            overlaysRef.current.forEach((o) => o.destroy());
+            overlaysRef.current = [];
+            polylinesRef.current.forEach((p) => p.setMap(null));
+            polylinesRef.current = [];
+            mapInstanceRef.current = null;
+        };
     }, []);
+
+    // Update Google Maps native style when theme changes
+    useEffect(() => {
+        if (!mapInstanceRef.current) return;
+        mapInstanceRef.current.setOptions({ styles: MAP_STYLES[mapTheme] });
+    }, [mapTheme]);
 
     // Render Markers & Routes
     useEffect(() => {
         const map = mapInstanceRef.current;
-        if (!map) return;
+        if (!map || !mapReady) return;
 
-        // Clear existing markers, polylines, and circles
-        map.eachLayer((layer) => {
-            if (layer instanceof L.Marker || layer instanceof L.Polyline || layer instanceof L.CircleMarker) {
-                map.removeLayer(layer);
-            }
-        });
+        // Clear previous overlays & polylines
+        overlaysRef.current.forEach((o) => o.destroy());
+        overlaysRef.current = [];
+        polylinesRef.current.forEach((p) => p.setMap(null));
+        polylinesRef.current = [];
 
         // 1. Render Batching Plants
         if (filterType === 'all' || filterType === 'plants') {
@@ -131,87 +184,86 @@ export function DeliveryMap({
                 if (!plant.lat || !plant.lng) return;
 
                 const isPlantSelected = selectedPlant?.id === plant.id;
+                const plantName = escapeHtml(plant.name.replace('Batching Plant ', 'BP '));
+                const plantMeta = escapeHtml(
+                    `${plant.code} · ${plant.daily_capacity_m3 ? `${plant.daily_capacity_m3} m³/d` : 'Ready'}`,
+                );
 
-                const plantIcon = L.divIcon({
-                    className: 'custom-map-icon',
-                    html: `
-                        <div class="relative flex flex-col items-center group cursor-pointer" style="transform: translate(-50%, -100%);">
-                            <!-- Radar Pulse Beacon Effect -->
-                            <div class="tonasa-radar-pulse"></div>
-                            
-                            <!-- Plant Badge Card -->
-                            <div style="
-                                background: #0c1d37;
+                const html = `
+                    <div class="relative flex flex-col items-center group cursor-pointer" style="transform: translate(-50%, -100%);">
+                        <div class="tonasa-radar-pulse"></div>
+                        <div style="
+                            background: #0c1d37;
+                            color: #ffffff;
+                            padding: 6px 12px;
+                            border-radius: 12px;
+                            font-size: 11px;
+                            font-weight: 800;
+                            box-shadow: 0 10px 25px -3px rgba(12, 29, 55, 0.45), 0 4px 6px -4px rgba(12, 29, 55, 0.2);
+                            display: flex;
+                            align-items: center;
+                            gap: 8px;
+                            border: 2px solid ${isPlantSelected ? '#ea580c' : '#ffffff'};
+                            white-space: nowrap;
+                            letter-spacing: 0.3px;
+                            backdrop-filter: blur(8px);
+                            transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+                        ">
+                            <span style="
+                                background: #ea580c;
                                 color: #ffffff;
-                                padding: 6px 12px;
-                                border-radius: 12px;
-                                font-size: 11px;
-                                font-weight: 800;
-                                box-shadow: 0 10px 25px -3px rgba(12, 29, 55, 0.45), 0 4px 6px -4px rgba(12, 29, 55, 0.2);
+                                width: 22px;
+                                height: 22px;
                                 display: flex;
                                 align-items: center;
-                                gap: 8px;
-                                border: 2px solid ${isPlantSelected ? '#ea580c' : '#ffffff'};
-                                white-space: nowrap;
-                                letter-spacing: 0.3px;
-                                backdrop-filter: blur(8px);
-                                transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-                            ">
-                                <span style="
-                                    background: #ea580c;
-                                    color: #ffffff;
-                                    width: 22px;
-                                    height: 22px;
-                                    display: flex;
-                                    align-items: center;
-                                    justify-content: center;
-                                    border-radius: 7px;
-                                    font-size: 11px;
-                                ">🏭</span>
-                                <div style="display: flex; flex-direction: column; text-align: left;">
-                                    <span style="font-weight: 800; font-size: 11px; line-height: 1.2;">
-                                        ${plant.name.replace('Batching Plant ', 'BP ')}
-                                    </span>
-                                    <span style="font-size: 9px; font-weight: 600; color: #cbd5e1; font-family: monospace;">
-                                        ${plant.code} · ${plant.daily_capacity_m3 ? plant.daily_capacity_m3 + ' m³/d' : 'Ready'}
-                                    </span>
-                                </div>
+                                justify-content: center;
+                                border-radius: 7px;
+                                font-size: 11px;
+                            ">🏭</span>
+                            <div style="display: flex; flex-direction: column; text-align: left;">
+                                <span style="font-weight: 800; font-size: 11px; line-height: 1.2;">
+                                    ${plantName}
+                                </span>
+                                <span style="font-size: 9px; font-weight: 600; color: #cbd5e1; font-family: monospace;">
+                                    ${plantMeta}
+                                </span>
                             </div>
-
-                            <!-- Pointer Arrow -->
-                            <div style="
-                                width: 0;
-                                height: 0;
-                                border-left: 6px solid transparent;
-                                border-right: 6px solid transparent;
-                                border-top: 7px solid #0c1d37;
-                                margin-top: -1px;
-                            "></div>
-                            
-                            <!-- Anchor Dot -->
-                            <div style="
-                                width: 10px;
-                                height: 10px;
-                                background: #ea580c;
-                                border: 2px solid #ffffff;
-                                border-radius: 50%;
-                                box-shadow: 0 0 12px #ea580c;
-                                margin-top: -3px;
-                            "></div>
                         </div>
-                    `,
-                    iconSize: [0, 0],
-                });
+                        <div style="
+                            width: 0;
+                            height: 0;
+                            border-left: 6px solid transparent;
+                            border-right: 6px solid transparent;
+                            border-top: 7px solid #0c1d37;
+                            margin-top: -1px;
+                        "></div>
+                        <div style="
+                            width: 10px;
+                            height: 10px;
+                            background: #ea580c;
+                            border: 2px solid #ffffff;
+                            border-radius: 50%;
+                            box-shadow: 0 0 12px #ea580c;
+                            margin-top: -3px;
+                        "></div>
+                    </div>
+                `;
 
-                const marker = L.marker([plant.lat, plant.lng], { icon: plantIcon }).addTo(map);
-                marker.on('click', () => {
-                    setSelectedPlant(plant);
-                    setSelectedItem(null);
+                const overlay = createHtmlOverlayMarker({
+                    map,
+                    position: { lat: Number(plant.lat), lng: Number(plant.lng) },
+                    html,
+                    zIndex: isPlantSelected ? 30 : 20,
+                    onClick: () => {
+                        setSelectedPlant(plant);
+                        setSelectedItem(null);
+                    },
                 });
+                overlaysRef.current.push(overlay);
             });
         }
 
-        // 2. Render Deliveries & Animated Routes
+        // 2. Render Deliveries & Routes
         if (filterType === 'all' || filterType === 'deliveries') {
             const groupedBySJ: { [code: string]: DeliveryItem[] } = {};
             deliveries.forEach((d) => {
@@ -220,40 +272,55 @@ export function DeliveryMap({
                 groupedBySJ[code].push(d);
             });
 
-            Object.entries(groupedBySJ).forEach(([sjCode, items]) => {
+            Object.values(groupedBySJ).forEach((items) => {
                 items.sort((a, b) => a.delivery_sequence - b.delivery_sequence);
                 const first = items[0];
                 const isMultiDrop = items.length > 1;
 
                 if (first.plant_lat && first.plant_lng) {
-                    const routePoints: [number, number][] = [[first.plant_lat, first.plant_lng]];
+                    const routePoints: google.maps.LatLngLiteral[] = [
+                        { lat: Number(first.plant_lat), lng: Number(first.plant_lng) },
+                    ];
                     items.forEach((it) => {
                         if (it.lat && it.lng) {
-                            routePoints.push([it.lat, it.lng]);
+                            routePoints.push({ lat: Number(it.lat), lng: Number(it.lng) });
                         }
                     });
 
                     if (routePoints.length > 1) {
-                        // Background glow line
-                        L.polyline(routePoints, {
-                            color: isMultiDrop ? '#2563eb' : '#ea580c',
-                            weight: 6,
-                            opacity: 0.25,
-                            lineCap: 'round',
-                        }).addTo(map);
+                        const glowLine = new google.maps.Polyline({
+                            path: routePoints,
+                            strokeColor: isMultiDrop ? '#2563eb' : '#ea580c',
+                            strokeWeight: 6,
+                            strokeOpacity: 0.25,
+                            map,
+                        });
+                        polylinesRef.current.push(glowLine);
 
-                        // Animated Dashed Line
-                        L.polyline(routePoints, {
-                            color: isMultiDrop ? '#1d4ed8' : '#ea580c',
-                            weight: 3.5,
-                            dashArray: '8, 8',
-                            opacity: 0.9,
-                            className: 'tonasa-moving-route',
-                        }).addTo(map);
+                        const dashSymbol: google.maps.Symbol = {
+                            path: 'M 0,-1 0,1',
+                            strokeOpacity: 0.9,
+                            strokeWeight: 3.5,
+                            strokeColor: isMultiDrop ? '#1d4ed8' : '#ea580c',
+                            scale: 3,
+                        };
+
+                        const dashedLine = new google.maps.Polyline({
+                            path: routePoints,
+                            strokeOpacity: 0,
+                            icons: [
+                                {
+                                    icon: dashSymbol,
+                                    offset: '0',
+                                    repeat: '16px',
+                                },
+                            ],
+                            map,
+                        });
+                        polylinesRef.current.push(dashedLine);
                     }
                 }
 
-                // Render Customer Destination Drop Markers
                 items.forEach((item) => {
                     if (!item.lat || !item.lng) return;
 
@@ -262,112 +329,103 @@ export function DeliveryMap({
                         ? 'linear-gradient(135deg, #1e40af, #2563eb)'
                         : 'linear-gradient(135deg, #0c1d37, #1e293b)';
                     const accentPill = isMultiDrop ? '#60a5fa' : '#ea580c';
+                    const customerName = escapeHtml(item.customer_name);
+                    const productLine = escapeHtml(`${item.quantity} ${item.unit} ${item.product_name || 'Beton'}`);
 
-                    const destIcon = L.divIcon({
-                        className: 'custom-map-icon',
-                        html: `
-                            <div class="relative flex flex-col items-center group cursor-pointer" style="transform: translate(-50%, -100%);">
-                                <div style="
-                                    background: ${badgeColor};
+                    const html = `
+                        <div class="relative flex flex-col items-center group cursor-pointer" style="transform: translate(-50%, -100%);">
+                            <div style="
+                                background: ${badgeColor};
+                                color: #ffffff;
+                                padding: 5px 10px;
+                                border-radius: 10px;
+                                font-size: 11px;
+                                font-weight: 700;
+                                box-shadow: 0 8px 20px rgba(0,0,0,0.25);
+                                display: flex;
+                                align-items: center;
+                                gap: 6px;
+                                border: 2px solid ${isSelected ? '#ea580c' : '#ffffff'};
+                                white-space: nowrap;
+                                max-width: 240px;
+                                backdrop-filter: blur(6px);
+                                transition: all 0.2s;
+                            ">
+                                <span style="
+                                    background: ${accentPill};
                                     color: #ffffff;
-                                    padding: 5px 10px;
-                                    border-radius: 10px;
-                                    font-size: 11px;
-                                    font-weight: 700;
-                                    box-shadow: 0 8px 20px rgba(0,0,0,0.25);
-                                    display: flex;
-                                    align-items: center;
-                                    gap: 6px;
-                                    border: 2px solid ${isSelected ? '#ea580c' : '#ffffff'};
-                                    white-space: nowrap;
-                                    max-width: 240px;
-                                    backdrop-filter: blur(6px);
-                                    transition: all 0.2s;
-                                ">
-                                    <span style="
-                                        background: ${accentPill};
-                                        color: #ffffff;
-                                        padding: 1px 5px;
-                                        border-radius: 6px;
-                                        font-size: 9px;
-                                        font-weight: 900;
-                                        font-family: monospace;
-                                    ">#${item.delivery_sequence}</span>
-                                    <div style="display: flex; flex-direction: column; overflow: hidden;">
-                                        <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px;">
-                                            ${item.customer_name}
-                                        </span>
-                                        <span style="font-size: 9px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                                            ${item.quantity} ${item.unit} ${item.product_name || 'Beton'}
-                                        </span>
-                                    </div>
+                                    padding: 1px 5px;
+                                    border-radius: 6px;
+                                    font-size: 9px;
+                                    font-weight: 900;
+                                    font-family: monospace;
+                                ">#${item.delivery_sequence}</span>
+                                <div style="display: flex; flex-direction: column; overflow: hidden;">
+                                    <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px;">
+                                        ${customerName}
+                                    </span>
+                                    <span style="font-size: 9px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                                        ${productLine}
+                                    </span>
                                 </div>
-                                <div style="
-                                    width: 0;
-                                    height: 0;
-                                    border-left: 5px solid transparent;
-                                    border-right: 5px solid transparent;
-                                    border-top: 6px solid #0c1d37;
-                                    margin-top: -1px;
-                                "></div>
-                                <div style="
-                                    width: 8px;
-                                    height: 8px;
-                                    background: ${isSelected ? '#ea580c' : '#3b82f6'};
-                                    border: 2px solid #ffffff;
-                                    border-radius: 50%;
-                                    box-shadow: 0 0 10px ${isSelected ? '#ea580c' : '#3b82f6'};
-                                "></div>
                             </div>
-                        `,
-                        iconSize: [0, 0],
-                    });
+                            <div style="
+                                width: 0;
+                                height: 0;
+                                border-left: 5px solid transparent;
+                                border-right: 5px solid transparent;
+                                border-top: 6px solid #0c1d37;
+                                margin-top: -1px;
+                            "></div>
+                            <div style="
+                                width: 8px;
+                                height: 8px;
+                                background: ${isSelected ? '#ea580c' : '#3b82f6'};
+                                border: 2px solid #ffffff;
+                                border-radius: 50%;
+                                box-shadow: 0 0 10px ${isSelected ? '#ea580c' : '#3b82f6'};
+                            "></div>
+                        </div>
+                    `;
 
-                    const marker = L.marker([item.lat, item.lng], { icon: destIcon }).addTo(map);
-                    marker.on('click', () => {
-                        setSelectedItem(item);
-                        setSelectedPlant(null);
+                    const overlay = createHtmlOverlayMarker({
+                        map,
+                        position: { lat: Number(item.lat), lng: Number(item.lng) },
+                        html,
+                        zIndex: isSelected ? 35 : 15,
+                        onClick: () => {
+                            setSelectedItem(item);
+                            setSelectedPlant(null);
+                        },
                     });
+                    overlaysRef.current.push(overlay);
                 });
             });
         }
-    }, [plants, deliveries, filterType, selectedItem, selectedPlant]);
+    }, [plants, deliveries, filterType, selectedItem, selectedPlant, mapReady]);
 
-    // Controls
     const resetView = () => {
         const map = mapInstanceRef.current;
-        if (map) {
-            map.flyTo(defaultCenter, defaultZoom, { duration: 1.2 });
-        }
+        if (!map) return;
+        map.panTo(DEFAULT_CENTER);
+        map.setZoom(DEFAULT_ZOOM);
     };
 
-    const zoomIn = () => mapInstanceRef.current?.zoomIn();
-    const zoomOut = () => mapInstanceRef.current?.zoomOut();
+    const zoomIn = () => {
+        const map = mapInstanceRef.current;
+        if (!map) return;
+        map.setZoom((map.getZoom() ?? DEFAULT_ZOOM) + 1);
+    };
+
+    const zoomOut = () => {
+        const map = mapInstanceRef.current;
+        if (!map) return;
+        map.setZoom(Math.max(1, (map.getZoom() ?? DEFAULT_ZOOM) - 1));
+    };
 
     return (
         <div className="relative overflow-hidden rounded-2xl border border-slate-200/90 bg-slate-900 shadow-xl dark:border-slate-800">
-            {/* Pure CSS map filters for Grey / Dark / Standard (No external API keys required) */}
             <style>{`
-                .custom-map-icon {
-                    background: transparent !important;
-                    border: none !important;
-                }
-                
-                /* 1. Theme: Abu-abu Minimalis (Grayscale OSM) */
-                .theme-grey-tiles .leaflet-tile-pane {
-                    filter: grayscale(100%) contrast(108%) brightness(95%);
-                }
-
-                /* 2. Theme: Dark Mode (Inverted & High-Contrast OSM) */
-                .theme-dark-tiles .leaflet-tile-pane {
-                    filter: grayscale(100%) invert(100%) contrast(125%) brightness(88%);
-                }
-
-                /* 3. Theme: Standard Natural OSM */
-                .theme-standard-tiles .leaflet-tile-pane {
-                    filter: saturate(105%) contrast(102%);
-                }
-
                 .tonasa-radar-pulse {
                     position: absolute;
                     top: 18px;
@@ -396,22 +454,12 @@ export function DeliveryMap({
                         opacity: 0;
                     }
                 }
-                .tonasa-moving-route {
-                    stroke-dashoffset: 0;
-                    animation: tonasa-dash 25s linear infinite;
-                }
-                @keyframes tonasa-dash {
-                    to {
-                        stroke-dashoffset: -1000;
-                    }
-                }
             `}</style>
 
             {/* Top HUD Control Bar */}
-            <div className="absolute top-3.5 left-3.5 right-3.5 z-[500] flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+            <div className="absolute top-3.5 left-3.5 right-3.5 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
                 {/* Left Live Badge & Filters */}
                 <div className="flex flex-wrap items-center gap-2 pointer-events-auto bg-slate-900/85 backdrop-blur-md border border-slate-700/60 p-1.5 rounded-2xl shadow-lg">
-                    {/* Live Indicator */}
                     <div className="flex items-center gap-2 px-3 py-1 bg-[#0c1d37] rounded-xl border border-slate-700/80 text-white">
                         <span className="relative flex size-2">
                             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
@@ -422,7 +470,6 @@ export function DeliveryMap({
                         </span>
                     </div>
 
-                    {/* Filter Pills */}
                     <div className="flex items-center gap-1 bg-slate-800/80 p-0.5 rounded-xl">
                         <button
                             type="button"
@@ -462,7 +509,6 @@ export function DeliveryMap({
 
                 {/* Right Theme Style & Action Controls */}
                 <div className="flex items-center gap-1.5 pointer-events-auto bg-slate-900/85 backdrop-blur-md border border-slate-700/60 p-1.5 rounded-2xl shadow-lg">
-                    {/* Theme Filter Selection */}
                     <div className="flex items-center gap-1 bg-slate-800/80 p-0.5 rounded-xl text-[11px] font-bold">
                         <button
                             type="button"
@@ -472,7 +518,7 @@ export function DeliveryMap({
                                     ? 'bg-slate-100 text-slate-900 shadow-xs'
                                     : 'text-slate-400 hover:text-slate-200'
                             }`}
-                            title="Tampilan Peta Abu-abu Minimalis (OpenStreetMap)"
+                            title="Tampilan Peta Abu-abu Minimalis (Google Maps)"
                         >
                             Abu-abu
                         </button>
@@ -504,7 +550,6 @@ export function DeliveryMap({
 
                     <div className="h-4 w-px bg-slate-700 mx-0.5" />
 
-                    {/* Reset Center */}
                     <button
                         type="button"
                         onClick={resetView}
@@ -514,7 +559,6 @@ export function DeliveryMap({
                         <RotateCcw className="size-3.5" />
                     </button>
 
-                    {/* Zoom Buttons */}
                     <button
                         type="button"
                         onClick={zoomIn}
@@ -534,13 +578,23 @@ export function DeliveryMap({
                 </div>
             </div>
 
-            {/* Map Canvas with dynamic Theme Class */}
-            <div className={`relative h-[560px] w-full bg-slate-100 dark:bg-slate-950 theme-${mapTheme}-tiles`}>
+            {/* Map Canvas */}
+            <div className="relative h-[560px] w-full bg-slate-100 dark:bg-slate-950">
                 <div ref={mapContainerRef} className="h-full w-full z-0" />
+
+                {mapError && (
+                    <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-900/80 p-6 text-center backdrop-blur-xs">
+                        <div className="max-w-md rounded-2xl border border-amber-400/40 bg-slate-900 p-5 text-slate-100 shadow-xl space-y-2">
+                            <AlertTriangle className="mx-auto size-7 text-amber-400" />
+                            <p className="text-sm font-bold">Peta Google Maps Tidak Dapat Dimuat</p>
+                            <p className="text-xs text-slate-300">{mapError}</p>
+                        </div>
+                    </div>
+                )}
 
                 {/* Floating Drawer: Selected Delivery Item */}
                 {selectedItem && (
-                    <div className="absolute bottom-14 left-4 right-4 sm:right-auto sm:w-[380px] bg-white/95 dark:bg-slate-900/95 backdrop-blur-md rounded-2xl border border-slate-200/90 dark:border-slate-800 p-4 shadow-2xl z-[1000] text-xs space-y-3 animate-in fade-in slide-in-from-bottom-3 duration-200">
+                    <div className="absolute bottom-14 left-4 right-4 sm:right-auto sm:w-[380px] bg-white/95 dark:bg-slate-900/95 backdrop-blur-md rounded-2xl border border-slate-200/90 dark:border-slate-800 p-4 shadow-2xl z-30 text-xs space-y-3 animate-in fade-in slide-in-from-bottom-3 duration-200">
                         <div className="flex items-start justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
                             <div className="flex items-center gap-2">
                                 <span className="inline-flex items-center rounded-lg bg-[#ea580c] px-2 py-0.5 font-mono text-xs font-black text-white">
@@ -564,7 +618,7 @@ export function DeliveryMap({
                         </div>
 
                         <div>
-                            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Proyek & Lokasi:</span>
+                            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Proyek &amp; Lokasi:</span>
                             <p className="font-bold text-slate-800 dark:text-slate-200 text-xs mt-0.5">
                                 {selectedItem.project_title || 'Proyek Lapangan'}
                             </p>
@@ -608,7 +662,7 @@ export function DeliveryMap({
 
                 {/* Floating Drawer: Selected Plant */}
                 {selectedPlant && (
-                    <div className="absolute bottom-14 left-4 right-4 sm:right-auto sm:w-[380px] bg-white/95 dark:bg-slate-900/95 backdrop-blur-md rounded-2xl border border-slate-200/90 dark:border-slate-800 p-4 shadow-2xl z-[1000] text-xs space-y-3 animate-in fade-in slide-in-from-bottom-3 duration-200">
+                    <div className="absolute bottom-14 left-4 right-4 sm:right-auto sm:w-[380px] bg-white/95 dark:bg-slate-900/95 backdrop-blur-md rounded-2xl border border-slate-200/90 dark:border-slate-800 p-4 shadow-2xl z-30 text-xs space-y-3 animate-in fade-in slide-in-from-bottom-3 duration-200">
                         <div className="flex items-start justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
                             <div className="flex items-center gap-2">
                                 <div className="size-8 rounded-xl bg-[#0c1d37] text-[#ea580c] flex items-center justify-center font-bold text-sm shadow-xs">
@@ -663,7 +717,6 @@ export function DeliveryMap({
 
             {/* Bottom Telematics & Legend Ribbon */}
             <div className="p-3.5 bg-slate-900 border-t border-slate-800 text-slate-300 flex flex-wrap items-center justify-between gap-3 text-xs">
-                {/* Metric Chips */}
                 <div className="flex flex-wrap items-center gap-2">
                     <div className="flex items-center gap-1.5 bg-slate-800/80 px-2.5 py-1 rounded-xl border border-slate-700/50">
                         <span className="size-2 rounded-full bg-[#ea580c] animate-pulse" />
@@ -684,7 +737,6 @@ export function DeliveryMap({
                     </div>
                 </div>
 
-                {/* Legend Hints */}
                 <div className="flex items-center gap-4 text-[11px] text-slate-400">
                     <span className="flex items-center gap-1.5">
                         <span className="size-2 rounded-full bg-[#ea580c]" /> Batching Plant Tonasa

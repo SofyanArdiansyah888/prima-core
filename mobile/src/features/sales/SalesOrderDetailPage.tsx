@@ -1,21 +1,17 @@
-import { useEffect, useRef, useState } from 'react';
-import { IonIcon, useIonViewWillEnter, useIonViewWillLeave } from '@ionic/react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { IonIcon, type RefresherEventDetail } from '@ionic/react';
 import {
   alertCircleOutline,
   arrowBackOutline,
   checkmarkCircleOutline,
   closeOutline,
-  informationCircleOutline,
   locateOutline,
   locationOutline,
   navigateOutline,
   refreshOutline,
   shieldCheckmarkOutline,
-  trashOutline,
 } from 'ionicons/icons';
-import L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { staffApi } from '../../data/staffApi';
 import { formatRupiah } from '../../domain/format';
 import type { SalesApprovalQuote, SalesOrderSummary } from '../../domain/types';
@@ -24,11 +20,15 @@ import { CashPaymentCard } from './CashPaymentCard';
 import {
   GPS_MAP_MAX_ZOOM,
   GPS_MAP_VIEW_ZOOM,
-  OSM_MAX_NATIVE_ZOOM,
   googleMapsDirUrl,
   useLiveGpsPosition,
   type GpsPosition,
 } from '../../shared/geo';
+import {
+  createHtmlOverlayMarker,
+  loadGoogleMaps,
+  type HtmlOverlayMarkerHandle,
+} from '../../lib/google-maps';
 
 const STATUS_LABEL: Record<string, string> = {
   PENDING_APPROVAL: 'Perlu Survei',
@@ -58,12 +58,15 @@ function escapeHtml(value: string): string {
 export default function SalesOrderDetailPage() {
   const { uuid } = useParams<{ uuid: string }>();
   const navigate = useNavigate();
+  const { pathname } = useLocation();
 
   const [order, setOrder] = useState<SalesOrderSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [mapError, setMapError] = useState('');
 
   // Form State
   const [lat, setLat] = useState<number>(-5.112);
@@ -78,20 +81,26 @@ export default function SalesOrderDetailPage() {
   const [rejectModalOpen, setRejectModalOpen] = useState(false);
   const [rejectionReason, setRejectionReason] = useState('');
 
-  // Leaflet map references
+  // Request lifecycle refs
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const loadedUuidRef = useRef<string | null>(null);
+
+  // Google Maps references
   const mapContainerRef = useRef<HTMLDivElement>(null);
-  const mapInstanceRef = useRef<L.Map | null>(null);
-  const markerRef = useRef<L.Marker | null>(null);
-  const polylineRef = useRef<L.Polyline | null>(null);
-  const gpsMarkerRef = useRef<L.CircleMarker | null>(null);
-  const gpsAccuracyRef = useRef<L.Circle | null>(null);
+  const mapInstanceRef = useRef<google.maps.Map | null>(null);
+  const plantOverlayRef = useRef<HtmlOverlayMarkerHandle | null>(null);
+  const projectOverlayRef = useRef<HtmlOverlayMarkerHandle | null>(null);
+  const infoWindowRef = useRef<google.maps.InfoWindow | null>(null);
+  const polylineRef = useRef<google.maps.Polyline | null>(null);
+  const gpsMarkerRef = useRef<google.maps.Marker | null>(null);
+  const gpsAccuracyRef = useRef<google.maps.Circle | null>(null);
   const centeredOnGpsRef = useRef(false);
+  const [mapReady, setMapReady] = useState(false);
 
   // Lokasi GPS sales (akurasi tinggi) = titik awal peta & rute.
-  const [pageVisible, setPageVisible] = useState(true);
-  useIonViewWillEnter(() => setPageVisible(true));
-  useIonViewWillLeave(() => setPageVisible(false));
-  const { position: gps, error: gpsError } = useLiveGpsPosition(pageVisible);
+  const isRouteActive = Boolean(uuid && pathname === `/sales/orders/${uuid}`);
+  const { position: gps, error: gpsError } = useLiveGpsPosition(isRouteActive);
   const gpsRef = useRef<GpsPosition | null>(null);
   gpsRef.current = gps;
 
@@ -122,7 +131,7 @@ export default function SalesOrderDetailPage() {
             distance_km: manualKm.trim() !== '' ? manualKmValue : null,
             ...(pumpAvailable ? { uses_concrete_pump: usesPump } : {}),
           },
-          controller.signal
+          controller.signal,
         );
         setQuote(res.data);
       } catch {
@@ -137,168 +146,290 @@ export default function SalesOrderDetailPage() {
     };
   }, [uuid, isPending, lat, lng, manualKm, manualKmValue, manualKmInvalid, usesPump, pumpAvailable]);
 
-  const fetchDetail = async () => {
+  const fetchDetail = useCallback(async (silent = false) => {
     if (!uuid) return;
-    setLoading(true);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
+    if (!silent) setLoading(true);
+    else setRefreshing(true);
+    setError('');
+
     try {
-      const res = await staffApi.getSalesOrderDetail(uuid);
+      const res = await staffApi.getSalesOrderDetail(uuid, controller.signal);
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
+
       const data = res.data;
+      const isInitialForOrder = loadedUuidRef.current !== data.uuid;
       setOrder(data);
-      const initialLat = data.delivery_lat ?? plantLat;
-      const initialLng = data.delivery_lng ?? plantLng;
-      setLat(initialLat);
-      setLng(initialLng);
-      setAddress(data.delivery_address || '');
-      setSurveyNotes(data.survey_notes || '');
-      setManualKm(data.is_distance_manual ? String(data.distance_km) : '');
-      setUsesPump(Boolean(data.uses_concrete_pump));
-    } catch (e: any) {
-      setError(e.message || 'Gagal memuat detail pesanan.');
+      loadedUuidRef.current = data.uuid;
+
+      // Isi form survei saat pertama membuka pesanan atau jika pesanan sudah bukan PENDING_APPROVAL
+      if (isInitialForOrder || data.status !== 'PENDING_APPROVAL') {
+        const initialLat = data.delivery_lat ?? data.plant?.lat ?? -5.112;
+        const initialLng = data.delivery_lng ?? data.plant?.lng ?? 119.489;
+        setLat(initialLat);
+        setLng(initialLng);
+        setAddress(data.delivery_address || '');
+        setSurveyNotes(data.survey_notes || '');
+        setManualKm(data.is_distance_manual ? String(data.distance_km) : '');
+        setUsesPump(Boolean(data.uses_concrete_pump));
+      }
+    } catch (e: unknown) {
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
+      setError(e instanceof Error ? e.message : 'Gagal memuat detail pesanan.');
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current && !controller.signal.aborted) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    }
+  }, [uuid]);
+
+  // Muat ulang setiap kali rute detail pesanan dimasuki (mengatasi cache IonRouterOutlet saat status tunai berubah di dashboard).
+  useEffect(() => {
+    if (!isRouteActive || !uuid) {
+      abortRef.current?.abort();
+      return;
+    }
+
+    const silent = loadedUuidRef.current === uuid;
+    void fetchDetail(silent);
+
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [isRouteActive, uuid, fetchDetail]);
+
+  // Segarkan otomatis saat app/tab kembali ke foreground (mis. setelah admin menolak tunai di dashboard).
+  useEffect(() => {
+    if (!isRouteActive || !uuid) return;
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchDetail(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [isRouteActive, uuid, fetchDetail]);
+
+  const handlePullRefresh = async (event: CustomEvent<RefresherEventDetail>) => {
+    try {
+      await fetchDetail(true);
+    } finally {
+      event.detail.complete();
     }
   };
 
-  useEffect(() => {
-    void fetchDetail();
-  }, [uuid]);
-
-  // Leaflet Map Init
+  // Google Maps Init
   useEffect(() => {
     if (!mapContainerRef.current || !order) return;
+    if (mapInstanceRef.current) return;
 
-    if (!mapInstanceRef.current) {
-      // Titik awal peta = lokasi GPS sales (tampilan zoom 17, bisa zoom in s.d. 21). Sebelum GPS didapat, tampilkan lokasi customer.
-      // Pin customer tetap terkunci (tidak bisa digeser); peta bisa digeser untuk melihat sekitar.
-      const start = gpsRef.current;
-      const map = L.map(mapContainerRef.current, {
-        center: start ? [start.lat, start.lng] : [lat, lng],
-        zoom: GPS_MAP_VIEW_ZOOM,
-        maxZoom: GPS_MAP_MAX_ZOOM,
-        zoomControl: true,
-        boxZoom: false,
-        keyboard: false,
+    let cancelled = false;
+    const start = gpsRef.current;
+
+    loadGoogleMaps()
+      .then(({ Map }) => {
+        if (cancelled || !mapContainerRef.current || mapInstanceRef.current) return;
+
+        const map = new Map(mapContainerRef.current, {
+          center: start ? { lat: start.lat, lng: start.lng } : { lat, lng },
+          zoom: GPS_MAP_VIEW_ZOOM,
+          maxZoom: GPS_MAP_MAX_ZOOM,
+          mapTypeControl: false,
+          streetViewControl: false,
+          fullscreenControl: false,
+          gestureHandling: 'greedy',
+        });
+        centeredOnGpsRef.current = Boolean(start);
+
+        const infoWindow = new google.maps.InfoWindow();
+        infoWindowRef.current = infoWindow;
+
+        // Plant Marker
+        plantOverlayRef.current = createHtmlOverlayMarker({
+          map,
+          position: { lat: plantLat, lng: plantLng },
+          zIndex: 10,
+          html: `<div style="transform: translate(-50%, -50%); background-color: #0c1d37; color: white; border-radius: 9999px; width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; font-size: 14px; border: 2px solid white; box-shadow: 0 2px 5px rgba(0,0,0,0.4);">🏭</div>`,
+          onClick: () => {
+            infoWindow.setPosition({ lat: plantLat, lng: plantLng });
+            infoWindow.setContent(
+              `<div style="font-size:12px;line-height:1.4"><b>${escapeHtml(order.plant?.name || 'Batching Plant')}</b><br>Titik Asal Armada</div>`,
+            );
+            infoWindow.open(map);
+          },
+        });
+
+        // Pin lokasi customer (terkunci, tidak bisa digeser)
+        const pinAddress = escapeHtml(order.delivery_address || 'Alamat belum diisi');
+        projectOverlayRef.current = createHtmlOverlayMarker({
+          map,
+          position: { lat, lng },
+          zIndex: 20,
+          html: `<div style="transform: translate(-50%, -50%); background-color: #d91424; color: white; border-radius: 9999px; width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; font-size: 16px; border: 2px solid white; box-shadow: 0 3px 8px rgba(0,0,0,0.5); cursor: pointer;">🚚</div>`,
+          onClick: () => {
+            infoWindow.setPosition({ lat, lng });
+            infoWindow.setContent(
+              `<div style="max-width:220px;font-size:12px;line-height:1.4">`
+                + `<b>Lokasi Proyek Customer</b><br>`
+                + `<span>${pinAddress}</span><br>`
+                + `<span style="font-family:monospace;color:#475569">${lat.toFixed(6)}, ${lng.toFixed(6)}</span><br>`
+                + `<a href="${escapeHtml(googleMapsDirUrl(lat, lng, gpsRef.current))}" target="_blank" rel="noreferrer" style="display:inline-block;margin-top:6px;font-weight:700;color:#2563eb">Rute ke Lokasi (Google Maps) ↗</a>`
+                + `</div>`,
+            );
+            infoWindow.open(map);
+          },
+        });
+
+        // Garis rute putus-putus: dari lokasi GPS sales (atau plant bila GPS belum ada) ke customer
+        const routeStart: google.maps.LatLngLiteral = start
+          ? { lat: start.lat, lng: start.lng }
+          : { lat: plantLat, lng: plantLng };
+
+        polylineRef.current = new google.maps.Polyline({
+          path: [routeStart, { lat, lng }],
+          strokeOpacity: 0,
+          icons: [
+            {
+              icon: {
+                path: 'M 0,-1 0,1',
+                strokeOpacity: 0.9,
+                strokeWeight: 3,
+                strokeColor: '#ea580c',
+                scale: 3,
+              },
+              offset: '0',
+              repeat: '12px',
+            },
+          ],
+          map,
+        });
+
+        mapInstanceRef.current = map;
+        setMapReady(true);
+        setMapError('');
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setMapError(err instanceof Error ? err.message : 'Gagal memuat Google Maps.');
       });
-      centeredOnGpsRef.current = !!start;
 
-      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        maxZoom: GPS_MAP_MAX_ZOOM,
-        maxNativeZoom: OSM_MAX_NATIVE_ZOOM,
-        attribution: '&copy; OpenStreetMap',
-      }).addTo(map);
+    return () => {
+      cancelled = true;
+    };
+  }, [order?.uuid]);
 
-      // Plant Icon
-      const plantIcon = L.divIcon({
-        className: 'plant-pin',
-        html: `<div style="background-color: #0c1d37; color: white; border-radius: 9999px; width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; font-size: 14px; border: 2px solid white; box-shadow: 0 2px 5px rgba(0,0,0,0.4);">🏭</div>`,
-        iconSize: [30, 30],
-        iconAnchor: [15, 15],
-      });
-
-      L.marker([plantLat, plantLng], { icon: plantIcon })
-        .bindPopup(`<b>${order.plant?.name || 'Batching Plant'}</b><br>Titik Asal Armada`)
-        .addTo(map);
-
-      // Pin lokasi customer (terkunci, tidak bisa digeser)
-      const truckIcon = L.divIcon({
-        className: 'truck-pin',
-        html: `<div style="background-color: #d91424; color: white; border-radius: 9999px; width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; font-size: 16px; border: 2px solid white; box-shadow: 0 3px 8px rgba(0,0,0,0.5); cursor: pointer;">🚚</div>`,
-        iconSize: [34, 34],
-        iconAnchor: [17, 17],
-      });
-
-      const marker = L.marker([lat, lng], {
-        draggable: false,
-        icon: truckIcon,
-      }).addTo(map);
-
-      const pinAddress = escapeHtml(order.delivery_address || 'Alamat belum diisi');
-      marker.bindPopup(() =>
-        `<div style="max-width:220px;font-size:12px;line-height:1.4">`
-          + `<b>Lokasi Proyek Customer</b><br>`
-          + `<span>${pinAddress}</span><br>`
-          + `<span style="font-family:monospace;color:#475569">${lat.toFixed(6)}, ${lng.toFixed(6)}</span><br>`
-          + `<a href="${escapeHtml(googleMapsDirUrl(lat, lng, gpsRef.current))}"target="_blank" rel="noreferrer" style="display:inline-block;margin-top:6px;font-weight:700;color:#2563eb">Rute ke Lokasi (Google Maps) ↗</a>`
-          + `</div>`,
-      );
-
-      markerRef.current = marker;
-
-      // Garis rute: dari lokasi GPS sales (atau plant bila GPS belum ada) ke customer
-      const routeStart: L.LatLngExpression = start ? [start.lat, start.lng] : [plantLat, plantLng];
-      const polyline = L.polyline([routeStart, [lat, lng]], {
-        color: '#ea580c',
-        weight: 3,
-        dashArray: '6, 6',
-      }).addTo(map);
-      polylineRef.current = polyline;
-
-      // Fit bounds
-
-      mapInstanceRef.current = map;
-    }
-  }, [order]);
+  // Cleanup map on unmount
+  useEffect(() => {
+    return () => {
+      plantOverlayRef.current?.destroy();
+      projectOverlayRef.current?.destroy();
+      polylineRef.current?.setMap(null);
+      gpsMarkerRef.current?.setMap(null);
+      gpsAccuracyRef.current?.setMap(null);
+      infoWindowRef.current?.close();
+      plantOverlayRef.current = null;
+      projectOverlayRef.current = null;
+      polylineRef.current = null;
+      gpsMarkerRef.current = null;
+      gpsAccuracyRef.current = null;
+      infoWindowRef.current = null;
+      mapInstanceRef.current = null;
+    };
+  }, []);
 
   // Update map pin & route
   useEffect(() => {
-    if (markerRef.current) {
-      markerRef.current.setLatLng([lat, lng]);
-    }
+    if (!mapReady) return;
+    projectOverlayRef.current?.setPosition({ lat, lng });
+    plantOverlayRef.current?.setPosition({ lat: plantLat, lng: plantLng });
+
     if (polylineRef.current) {
-      const routeStart: L.LatLngExpression = gps ? [gps.lat, gps.lng] : [plantLat, plantLng];
-      polylineRef.current.setLatLngs([routeStart, [lat, lng]]);
+      const routeStart: google.maps.LatLngLiteral = gps
+        ? { lat: gps.lat, lng: gps.lng }
+        : { lat: plantLat, lng: plantLng };
+      polylineRef.current.setPath([routeStart, { lat, lng }]);
     }
-  }, [lat, lng, plantLat, plantLng, gps]);
+  }, [lat, lng, plantLat, plantLng, gps, mapReady]);
 
   // Titik lokasi GPS sales + lingkar akurasi; pusatkan peta sekali saat fix pertama didapat.
   useEffect(() => {
     const map = mapInstanceRef.current;
-    if (!map || !gps) return;
+    if (!map || !mapReady || !gps) return;
 
-    const latLng: L.LatLngExpression = [gps.lat, gps.lng];
+    const pos: google.maps.LatLngLiteral = { lat: gps.lat, lng: gps.lng };
+
     if (!gpsAccuracyRef.current) {
-      gpsAccuracyRef.current = L.circle(latLng, {
+      gpsAccuracyRef.current = new google.maps.Circle({
+        map,
+        center: pos,
         radius: gps.accuracy,
-        color: '#2563eb',
-        weight: 1,
+        strokeColor: '#2563eb',
+        strokeWeight: 1,
         fillColor: '#3b82f6',
         fillOpacity: 0.12,
-        interactive: false,
-      }).addTo(map);
+        clickable: false,
+      });
     } else {
-      gpsAccuracyRef.current.setLatLng(latLng).setRadius(gps.accuracy);
+      gpsAccuracyRef.current.setCenter(pos);
+      gpsAccuracyRef.current.setRadius(gps.accuracy);
     }
 
     if (!gpsMarkerRef.current) {
-      gpsMarkerRef.current = L.circleMarker(latLng, {
-        radius: 8,
-        color: '#ffffff',
-        weight: 3,
-        fillColor: '#2563eb',
-        fillOpacity: 1,
-      })
-        .bindPopup(() => {
-          const p = gpsRef.current;
-          return p
-            ? `<b>Lokasi Anda</b><br><span style="font-family:monospace">${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}</span><br>Akurasi ±${Math.round(p.accuracy)} m`
-            : '<b>Lokasi Anda</b>';
-        })
-        .addTo(map);
+      const gpsMarker = new google.maps.Marker({
+        map,
+        position: pos,
+        title: 'Lokasi Anda',
+        icon: {
+          path: google.maps.SymbolPath.CIRCLE,
+          scale: 8,
+          fillColor: '#2563eb',
+          fillOpacity: 1,
+          strokeColor: '#ffffff',
+          strokeWeight: 3,
+        },
+      });
+      gpsMarker.addListener('click', () => {
+        const p = gpsRef.current;
+        const iw = infoWindowRef.current;
+        if (!iw) return;
+        iw.setContent(
+          p
+            ? `<div style="font-size:12px"><b>Lokasi Anda</b><br><span style="font-family:monospace">${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}</span><br>Akurasi ±${Math.round(p.accuracy)} m</div>`
+            : '<div style="font-size:12px"><b>Lokasi Anda</b></div>',
+        );
+        iw.open({ map, anchor: gpsMarker });
+      });
+      gpsMarkerRef.current = gpsMarker;
     } else {
-      gpsMarkerRef.current.setLatLng(latLng);
+      gpsMarkerRef.current.setPosition(pos);
     }
 
     if (!centeredOnGpsRef.current) {
       centeredOnGpsRef.current = true;
-      map.setView(latLng, GPS_MAP_VIEW_ZOOM, { animate: false });
+      map.setCenter(pos);
+      map.setZoom(GPS_MAP_VIEW_ZOOM);
     }
-  }, [gps, order]);
+  }, [gps, mapReady]);
 
   const centerOnMe = () => {
-    if (gps) mapInstanceRef.current?.setView([gps.lat, gps.lng], GPS_MAP_VIEW_ZOOM, { animate: true });
+    const map = mapInstanceRef.current;
+    if (map && gps) {
+      map.panTo({ lat: gps.lat, lng: gps.lng });
+      map.setZoom(GPS_MAP_VIEW_ZOOM);
+    }
   };
+
   const centerOnProject = () => {
-    mapInstanceRef.current?.setView([lat, lng], GPS_MAP_VIEW_ZOOM, { animate: true });
+    const map = mapInstanceRef.current;
+    if (map) {
+      map.panTo({ lat, lng });
+      map.setZoom(GPS_MAP_VIEW_ZOOM);
+    }
   };
 
   const handleApprove = async () => {
@@ -317,8 +448,8 @@ export default function SalesOrderDetailPage() {
       setSuccessMsg(res.message);
       setOrder(res.data);
       setTimeout(() => navigate('/sales/orders', { replace: true }), 1500);
-    } catch (e: any) {
-      setError(e.message || 'Gagal menyetujui pesanan.');
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Gagal menyetujui pesanan.');
     } finally {
       setSubmitting(false);
     }
@@ -336,8 +467,8 @@ export default function SalesOrderDetailPage() {
       setRejectModalOpen(false);
       setOrder(res.data);
       setTimeout(() => navigate('/sales/orders', { replace: true }), 1500);
-    } catch (e: any) {
-      setError(e.message || 'Gagal menolak pesanan.');
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Gagal menolak pesanan.');
     } finally {
       setSubmitting(false);
     }
@@ -348,7 +479,7 @@ export default function SalesOrderDetailPage() {
       <Screen>
         <div className="py-24 text-center text-xs text-slate-500">
           <div className="inline-block size-6 animate-spin rounded-full border-2 border-slate-300 border-t-[#0c1d37] mb-2" />
-          <p>Memuat peta & detail pesanan...</p>
+          <p>Memuat peta &amp; detail pesanan...</p>
         </div>
       </Screen>
     );
@@ -357,22 +488,31 @@ export default function SalesOrderDetailPage() {
   if (!order) {
     return (
       <Screen>
-        <div className="p-4 text-center">
+        <div className="p-4 text-center space-y-3">
           <p className="text-xs text-red-600">{error || 'Pesanan tidak ditemukan.'}</p>
-          <button
-            type="button"
-            onClick={() => navigate('/sales/orders')}
-            className="mt-3 text-xs font-bold text-[#0c1d37] underline"
-          >
-            Kembali ke Daftar
-          </button>
+          <div className="flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => void fetchDetail(false)}
+              className="rounded-lg bg-[#0c1d37] px-3 py-1.5 text-xs font-bold text-white"
+            >
+              Coba Lagi
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/sales/orders')}
+              className="text-xs font-bold text-[#0c1d37] underline"
+            >
+              Kembali ke Daftar
+            </button>
+          </div>
         </div>
       </Screen>
     );
   }
 
   return (
-    <Screen>
+    <Screen onRefresh={handlePullRefresh}>
       {/* Top Bar */}
       <div className="sticky top-0 z-40 flex items-center justify-between border-b border-slate-200 bg-[#0c1d37] px-4 py-3 text-white shadow-md">
         <button
@@ -387,6 +527,17 @@ export default function SalesOrderDetailPage() {
         <span className="font-mono text-xs font-black text-amber-400">
           {order.code}
         </span>
+
+        <button
+          type="button"
+          onClick={() => void fetchDetail(true)}
+          disabled={refreshing}
+          className="flex items-center gap-1 rounded-lg bg-white/10 px-2 py-1 text-[11px] font-bold text-slate-100 hover:bg-white/20 disabled:opacity-60"
+          title="Segarkan status pesanan"
+        >
+          <IonIcon icon={refreshOutline} className={`text-sm ${refreshing ? 'animate-spin' : ''}`} />
+          <span>Segarkan</span>
+        </button>
       </div>
 
       <div className="p-4 space-y-4">
@@ -460,7 +611,16 @@ export default function SalesOrderDetailPage() {
 
           <div className="relative overflow-hidden rounded-2xl border-2 border-slate-300 bg-slate-100 shadow-sm h-64">
             <div ref={mapContainerRef} className="w-full h-full z-0" />
-            <div className="absolute bottom-2 right-2 z-[500] flex flex-col items-end gap-1.5">
+            {mapError && (
+              <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-900/80 p-4 text-center text-white">
+                <div className="max-w-xs space-y-1">
+                  <IonIcon icon={alertCircleOutline} className="text-2xl text-amber-400" />
+                  <p className="text-xs font-bold">Google Maps Gagal Dimuat</p>
+                  <p className="text-[11px] text-slate-200">{mapError}</p>
+                </div>
+              </div>
+            )}
+            <div className="absolute bottom-2 right-2 z-20 flex flex-col items-end gap-1.5">
               <button
                 type="button"
                 onClick={centerOnMe}
@@ -480,8 +640,8 @@ export default function SalesOrderDetailPage() {
               </button>
             </div>
             {order.status === 'PENDING_APPROVAL' && (
-              <div className="pointer-events-none absolute left-2 right-2 top-2 z-[500] ml-10 rounded-lg border border-slate-200 bg-white/90 px-2.5 py-1 text-[10px] font-bold text-slate-800 shadow-xs backdrop-blur-xs">
-                📍 Ketuk pin merah (🚚) untuk melihat alamat lengkap & koordinat lokasi customer.
+              <div className="pointer-events-none absolute left-2 right-2 top-2 z-20 rounded-lg border border-slate-200 bg-white/90 px-2.5 py-1 text-[10px] font-bold text-slate-800 shadow-xs backdrop-blur-xs">
+                📍 Ketuk pin merah (🚚) untuk melihat alamat lengkap &amp; koordinat lokasi customer.
               </div>
             )}
           </div>

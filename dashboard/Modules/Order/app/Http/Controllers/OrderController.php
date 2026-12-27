@@ -57,7 +57,7 @@ class OrderController extends Controller
             ->withQueryString();
 
         foreach ($orders->getCollection() as $orderItem) {
-            if ($orderItem->payment_method === 'MIDTRANS' && $orderItem->payment_status === 'PENDING') {
+            if ($midtrans->shouldSyncPending($orderItem)) {
                 $midtrans->checkPaymentStatus($orderItem);
             }
         }
@@ -98,7 +98,7 @@ class OrderController extends Controller
     {
         $this->ensurePlantAccess($order->batching_plant_id);
 
-        if ($order->payment_method === 'MIDTRANS' && $order->payment_status === 'PENDING') {
+        if ($midtrans->shouldSyncPending($order)) {
             $order = $midtrans->checkPaymentStatus($order);
         }
 
@@ -157,7 +157,7 @@ class OrderController extends Controller
         $data = $request->validate(['reason' => ['required', 'string', 'max:500']]);
         $cash->reject($order, $request->user(), $data['reason']);
 
-        return back()->with('success', "Pembayaran tunai pesanan {$order->code} ditolak. Customer dapat membayar kembali secara online.");
+        return back()->with('success', "Pembayaran tunai pesanan {$order->code} ditolak. Sales dapat mencatat ulang pembayaran tunai atau customer dapat membayar secara online.");
     }
 
     /** Cetak Sales Order (SO) sebagai PDF di tab baru. */
@@ -222,7 +222,7 @@ class OrderController extends Controller
     {
         $this->ensurePlantAccess($order->batching_plant_id);
 
-        $order = $midtrans->checkPaymentStatus($order);
+        $order = $midtrans->checkPaymentStatus($order, allowCandidateProbe: true);
         $statusLabel = $order->payment_status === 'PAID' ? 'LUNAS (Terverifikasi Midtrans)' : $order->payment_status;
 
         return back()->with('success', "Status pembayaran pesanan {$order->code}: {$statusLabel}.");

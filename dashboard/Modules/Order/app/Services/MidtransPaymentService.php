@@ -228,40 +228,78 @@ class MidtransPaymentService
     }
 
     /**
+     * Apakah pesanan ini layak dicek statusnya secara otomatis saat load list/detail.
+     * Hanya pesanan MIDTRANS yang belum lunas, sudah melewati verifikasi lokasi,
+     * dan memang sudah pernah membuat transaksi Snap (memiliki snap_token / midtrans_order_id).
+     */
+    public function shouldSyncPending(Order $order): bool
+    {
+        if ($order->payment_method !== 'MIDTRANS' || $order->payment_status !== 'PENDING') {
+            return false;
+        }
+
+        if (in_array($order->status, ['PENDING_APPROVAL', 'CANCELLED'], true)) {
+            return false;
+        }
+
+        $midtransOrderId = is_array($order->payment_payload)
+            ? ($order->payment_payload['midtrans_order_id'] ?? null)
+            : null;
+
+        return ! empty($midtransOrderId) || ! empty($order->snap_token);
+    }
+
+    /**
      * Check real-time payment status from Midtrans API and sync order.
      */
-    public function checkPaymentStatus(Order $order): Order
+    public function checkPaymentStatus(Order $order, bool $allowCandidateProbe = false): Order
     {
         if ($order->payment_method !== 'MIDTRANS' || $order->payment_status === 'PAID') {
             return $order;
         }
 
-        $orderId = $order->payment_payload['midtrans_order_id'] ?? null;
+        if (in_array($order->status, ['PENDING_APPROVAL', 'CANCELLED'], true)) {
+            return $order;
+        }
+
+        $orderId = is_array($order->payment_payload)
+            ? ($order->payment_payload['midtrans_order_id'] ?? null)
+            : null;
+
+        if (! $allowCandidateProbe && empty($orderId) && empty($order->snap_token)) {
+            return $order;
+        }
+
         $orderIdCandidates = [];
 
         if ($orderId) {
+            // Sudah tahu persis order_id Midtrans terakhir -> cukup 1 request agar tidak membebani endpoint list.
             $orderIdCandidates[] = $orderId;
-        }
+        } elseif ($allowCandidateProbe) {
+            // Probing kandidat hanya untuk aksi manual "Cek Status" bila transaksi lama tidak menyimpan midtrans_order_id.
+            $uuidPart = substr(str_replace('-', '', $order->uuid), 0, 6);
+            $base = "{$order->code}-{$uuidPart}";
+            $createdAtTs = $order->created_at?->timestamp;
 
-        // Add standard candidate patterns
-        $uuidPart = substr(str_replace('-', '', $order->uuid), 0, 6);
-        $base = "{$order->code}-{$uuidPart}";
-        $createdAtTs = $order->created_at?->timestamp;
-
-        if ($createdAtTs) {
-            $orderIdCandidates[] = "{$base}-{$createdAtTs}";
-            for ($offset = 1; $offset <= 5; $offset++) {
-                $orderIdCandidates[] = "{$base}-".($createdAtTs + $offset);
-                $orderIdCandidates[] = "{$base}-".($createdAtTs - $offset);
+            if ($createdAtTs) {
+                $orderIdCandidates[] = "{$base}-{$createdAtTs}";
+                for ($offset = 1; $offset <= 5; $offset++) {
+                    $orderIdCandidates[] = "{$base}-".($createdAtTs + $offset);
+                    $orderIdCandidates[] = "{$base}-".($createdAtTs - $offset);
+                }
             }
+            $orderIdCandidates[] = $order->code;
+        } else {
+            $orderIdCandidates[] = $order->code;
         }
-        $orderIdCandidates[] = $order->code;
 
-        $httpClient = Http::withHeaders([
-            'Accept' => 'application/json',
-            'Content-Type' => 'application/json',
-            'Authorization' => 'Basic '.base64_encode($this->serverKey.':'),
-        ]);
+        $httpClient = Http::connectTimeout(3)
+            ->timeout(5)
+            ->withHeaders([
+                'Accept' => 'application/json',
+                'Content-Type' => 'application/json',
+                'Authorization' => 'Basic '.base64_encode($this->serverKey.':'),
+            ]);
 
         if (! $this->isProduction) {
             $httpClient = $httpClient->withoutVerifying();

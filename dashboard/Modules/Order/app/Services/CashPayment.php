@@ -57,6 +57,7 @@ class CashPayment
             $order->update([
                 'payment_method' => 'CASH',
                 'payment_channel' => null,
+                'payment_status' => 'PENDING',
                 'cash_payment_amount' => round($amount, 2),
                 'cash_payment_proof_path' => $path,
                 'cash_payment_notes' => $notes,

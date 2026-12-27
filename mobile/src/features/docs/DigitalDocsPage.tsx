@@ -1,5 +1,5 @@
-import { useEffect, useState, useMemo } from 'react';
-import { IonIcon, useIonViewWillEnter, type RefresherEventDetail } from '@ionic/react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { IonIcon, type RefresherEventDetail } from '@ionic/react';
 import {
   alertCircleOutline,
   arrowBackOutline,
@@ -15,7 +15,7 @@ import {
   shieldCheckmarkOutline,
 } from 'ionicons/icons';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../../data/api';
 import { formatDate, formatQty, formatRupiah } from '../../domain/format';
 import { orderStatusTone } from '../../domain/rules';
@@ -33,6 +33,7 @@ type ToastState = {
 
 export default function DigitalDocsPage() {
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const [searchParams] = useSearchParams();
   const paramCode = searchParams.get('code');
 
@@ -42,6 +43,10 @@ export default function DigitalDocsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [isDownloading, setIsDownloading] = useState(false);
+
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const hasLoadedRef = useRef(false);
 
   const [toast, setToast] = useState<ToastState>({
     show: false,
@@ -56,39 +61,50 @@ export default function DigitalDocsPage() {
     }, 3500);
   };
 
-  const loadOrders = async () => {
-    setLoading(true);
+  const loadOrders = useCallback(async (silent = false) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
+    if (!silent) setLoading(true);
     setError('');
     try {
-      const res = await api.orders();
-      setOrders(res.data);
+      const res = await api.orders(1, controller.signal);
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
+      setOrders(res.data ?? []);
+      hasLoadedRef.current = true;
     } catch (err) {
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : 'Gagal memuat dokumen digital.');
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current && !controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  };
+  }, []);
 
   const handlePullRefresh = async (event: CustomEvent<RefresherEventDetail>) => {
     try {
-      const res = await api.orders();
-      setOrders(res.data);
+      await loadOrders(true);
       triggerToast('Dokumen digital diperbarui.', 'info');
-      setError('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal memperbarui data.');
     } finally {
       event.detail.complete();
     }
   };
 
-  useIonViewWillEnter(() => {
-    void loadOrders();
-  });
-
   useEffect(() => {
-    void loadOrders();
-  }, []);
+    if (pathname !== '/tabs/docs') {
+      abortRef.current?.abort();
+      return;
+    }
+
+    void loadOrders(hasLoadedRef.current);
+
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [pathname, loadOrders]);
 
   // Filtered orders for list view
   const filteredOrders = useMemo(() => {
@@ -223,8 +239,15 @@ export default function DigitalDocsPage() {
       {loading ? (
         <DocSkeleton />
       ) : error ? (
-        <div className="p-4">
+        <div className="p-4 space-y-2.5">
           <ErrorText>{error}</ErrorText>
+          <button
+            type="button"
+            onClick={() => void loadOrders(false)}
+            className="rounded-xl bg-[#0c1d37] px-4 py-2 text-xs font-bold text-white cursor-pointer"
+          >
+            Coba Lagi
+          </button>
         </div>
       ) : orders.length === 0 ? (
         <div className="flex min-h-[60vh] flex-col items-center justify-center px-6 text-center">

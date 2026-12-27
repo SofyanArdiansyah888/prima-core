@@ -1,5 +1,5 @@
-import { useEffect, useState, useMemo, useCallback } from 'react';
-import { IonIcon, useIonViewWillEnter, type RefresherEventDetail } from '@ionic/react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { IonIcon, type RefresherEventDetail } from '@ionic/react';
 import { 
   searchOutline, 
   closeOutline, 
@@ -8,12 +8,11 @@ import {
   cartOutline, 
   arrowForwardOutline, 
   notificationsOutline,
-  flameOutline,
   starOutline,
   chevronForwardOutline
 } from 'ionicons/icons';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../../data/api';
 import { useCart } from '../../data/cart';
 import { formatQty } from '../../domain/format';
@@ -21,7 +20,6 @@ import { categoryLabel, quantityAfterStep } from '../../domain/rules';
 import type { HomeBanner, Product } from '../../domain/types';
 import { 
   CategoryModal, 
-  ErrorText, 
   ProductCardSkeleton, 
   SafeImage,
   Screen 
@@ -207,6 +205,7 @@ function ShowcaseCard({
 
 export default function HomePage() {
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const cart = useCart();
   const [selectedCategory, setSelectedCategory] = useState(searchParams.get('kategori') ?? 'all');
@@ -220,21 +219,22 @@ export default function HomePage() {
   const [pendingConflictProduct, setPendingConflictProduct] = useState<Product | null>(null);
   const [activeOrderCount, setActiveOrderCount] = useState(0);
 
-  const refreshActiveOrders = useCallback(async () => {
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const hasLoadedRef = useRef(false);
+
+  const refreshActiveOrders = useCallback(async (signal?: AbortSignal) => {
     try {
-      const response = await api.orders();
+      const response = await api.orders(1, signal);
+      if (signal?.aborted) return;
       const active = (response?.data || []).filter(
         (o) => o.status !== 'COMPLETED' && o.status !== 'CANCELLED'
       ).length;
       setActiveOrderCount(active);
     } catch {
-      setActiveOrderCount(0);
+      // Abaikan error badge notifikasi agar tidak mengganggu katalog utama.
     }
   }, []);
-
-  useIonViewWillEnter(() => {
-    void refreshActiveOrders();
-  });
 
   // Auto-rotate hero slider every 5 seconds
   useEffect(() => {
@@ -249,45 +249,60 @@ export default function HomePage() {
     setSelectedCategory(searchParams.get('kategori') ?? 'all');
   }, [searchParams]);
 
-  const loadAllProducts = async () => {
-    setLoading(true);
+  const loadAllProducts = useCallback(async (silent = false) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
+    if (!silent) setLoading(true);
     setError('');
     try {
       const [categoryResponse, productResponse, bannerResponse] = await Promise.all([
-        api.categories(),
-        api.products(),
-        api.banners(),
+        api.categories(controller.signal),
+        api.products(undefined, controller.signal),
+        api.banners(controller.signal),
       ]);
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
       setQuickCategories(categoryResponse.data.map((item) => ({ id: item.slug, label: item.name })));
       setProducts(productResponse.data);
       setHeroSlides(bannerResponse.data);
-      setCurrentSlide(0);
-      void refreshActiveOrders();
+      if (!hasLoadedRef.current) setCurrentSlide(0);
+      hasLoadedRef.current = true;
+      void refreshActiveOrders(controller.signal);
     } catch (reason) {
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
       setError(reason instanceof Error ? reason.message : 'Gagal memuat produk.');
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current && !controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  };
+  }, [refreshActiveOrders]);
 
   useEffect(() => {
-    void loadAllProducts();
-  }, []);
+    if (pathname !== '/tabs/home') {
+      abortRef.current?.abort();
+      return;
+    }
+
+    if (!hasLoadedRef.current) {
+      void loadAllProducts(false);
+    } else {
+      // Saat kembali ke tab Home, segarkan badge order aktif di latar belakang tanpa double-fetch katalog.
+      const controller = new AbortController();
+      abortRef.current = controller;
+      void refreshActiveOrders(controller.signal);
+    }
+
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [pathname, loadAllProducts, refreshActiveOrders]);
 
   const handlePullRefresh = async (event: CustomEvent<RefresherEventDetail>) => {
     try {
-      const [categoryResponse, productResponse, bannerResponse] = await Promise.all([
-        api.categories(),
-        api.products(),
-        api.banners(),
-      ]);
-      setQuickCategories(categoryResponse.data.map((item) => ({ id: item.slug, label: item.name })));
-      setProducts(productResponse.data);
-      setHeroSlides(bannerResponse.data);
-      setError('');
-      void refreshActiveOrders();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Gagal memperbarui data.');
+      await loadAllProducts(true);
     } finally {
       event.detail.complete();
     }
@@ -432,7 +447,18 @@ export default function HomePage() {
         {/* Main Content Area */}
         <div className="w-full min-w-0 space-y-4 pt-3">
           
-          <ErrorText>{error}</ErrorText>
+          {error && (
+            <div className="mx-4 flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-[#d91424]">
+              <span className="font-semibold">{error}</span>
+              <button
+                type="button"
+                onClick={() => void loadAllProducts(false)}
+                className="shrink-0 rounded-lg bg-[#d91424] px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
+              >
+                Coba Lagi
+              </button>
+            </div>
+          )}
 
           {/* ========================================================================= */}
           {/* 3. KATEGORI SECTION: Clean Horizontal Category Icons Grid                 */}

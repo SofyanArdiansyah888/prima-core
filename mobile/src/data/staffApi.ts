@@ -35,7 +35,9 @@ export function setStaffUser(user: StaffUser | null): void {
   }
 }
 
-async function staffRequest<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+const DEFAULT_STAFF_TIMEOUT_MS = 15_000;
+
+async function staffRequest<T>(endpoint: string, options: RequestInit = {}, timeoutMs = DEFAULT_STAFF_TIMEOUT_MS): Promise<T> {
   const token = getStaffToken();
   const isForm = typeof FormData !== 'undefined' && options.body instanceof FormData;
   const headers: Record<string, string> = {
@@ -49,10 +51,43 @@ async function staffRequest<T>(endpoint: string, options: RequestInit = {}): Pro
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const response = await fetch(`${API_URL}${endpoint}`, {
-    ...options,
-    headers,
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const externalSignal = options.signal;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_URL}${endpoint}`, {
+      ...options,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (externalSignal?.aborted && !timedOut) {
+      throw err;
+    }
+    if (timedOut) {
+      throw new Error('Koneksi ke server habis waktu. Periksa jaringan Anda lalu coba lagi.');
+    }
+    throw new Error('Tidak dapat terhubung ke server. Periksa koneksi internet Anda.');
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
 
   const body = (await response.json().catch(() => ({}))) as Record<string, any>;
 
@@ -116,14 +151,15 @@ export const staffApi = {
   },
 
   // Sales APIs
-  getSalesOrders(tab: 'pending' | 'history' = 'pending') {
+  getSalesOrders(tab: 'pending' | 'history' = 'pending', signal?: AbortSignal) {
     return staffRequest<{ data: SalesOrderSummary[]; meta: { current_page: number; last_page: number; total: number } }>(
-      `/api/sales/v1/orders?tab=${tab}`
+      `/api/sales/v1/orders?tab=${tab}`,
+      { signal }
     );
   },
 
-  getSalesOrderDetail(uuid: string) {
-    return staffRequest<{ data: SalesOrderSummary }>(`/api/sales/v1/orders/${uuid}`);
+  getSalesOrderDetail(uuid: string, signal?: AbortSignal) {
+    return staffRequest<{ data: SalesOrderSummary }>(`/api/sales/v1/orders/${uuid}`, { signal });
   },
 
   /** Pratinjau ongkir & total bila di-ACC dengan jarak aktual / titik / CP ini (tidak menyimpan). */
@@ -176,9 +212,10 @@ export const staffApi = {
   },
 
   // Driver APIs
-  getDriverDeliveries(tab: 'active' | 'completed' = 'active') {
+  getDriverDeliveries(tab: 'active' | 'completed' = 'active', signal?: AbortSignal) {
     return staffRequest<{ data: DriverDeliverySummary[]; meta: { current_page: number; last_page: number; total: number } }>(
-      `/api/driver/v1/deliveries?tab=${tab}`
+      `/api/driver/v1/deliveries?tab=${tab}`,
+      { signal }
     );
   },
 

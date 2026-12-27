@@ -1,20 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { router } from '@inertiajs/react';
-import L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
 import {
     CheckCircle2,
     XCircle,
-    MapPin,
-    Building2,
     Truck,
     RotateCcw,
-    AlertCircle,
+    AlertTriangle,
     Info,
-    ShieldCheck
+    ShieldCheck,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ConfirmModal } from '@/components/ui/confirm-modal';
+import { loadGoogleMaps } from '@/lib/google-maps';
 
 type OrderProps = {
     uuid: string;
@@ -61,6 +58,18 @@ function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): nu
     return Math.round(R * c * 100) / 100;
 }
 
+function escapeHtml(value: string): string {
+    return value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] ?? ch);
+}
+
+function makeCirclePinDataUrl(bgColor: string, label: string): string {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="0 0 38 38">
+        <circle cx="19" cy="19" r="16" fill="${bgColor}" stroke="#ffffff" stroke-width="3"/>
+        <text x="19" y="24" text-anchor="middle" font-size="14" font-family="sans-serif" font-weight="700" fill="#ffffff">${label}</text>
+    </svg>`;
+    return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
+}
+
 export function LocationVerificationCard({ order }: { order: OrderProps }) {
     const originalLat = Number(order.delivery_lat) || -4.805;
     const originalLng = Number(order.delivery_lng) || 119.561;
@@ -70,23 +79,23 @@ export function LocationVerificationCard({ order }: { order: OrderProps }) {
     const [address, setAddress] = useState<string>(order.delivery_address || '');
     const [notes, setNotes] = useState<string>(order.survey_notes || '');
     const [submitting, setSubmitting] = useState<boolean>(false);
+    const [mapError, setMapError] = useState<string | null>(null);
 
     const [rejectModalOpen, setRejectModalOpen] = useState(false);
     const [rejectionReason, setRejectionReason] = useState('');
-    // Jarak jalan manual (km) — kosong = pakai jarak GPS
     const [manualKm, setManualKm] = useState('');
     const [usesPump, setUsesPump] = useState<boolean>(Boolean(order.uses_concrete_pump));
     const pumpRate = order.items?.[0]?.product?.category === 'readymix' ? Number(order.batching_plant?.concrete_pump_fee ?? 0) : 0;
     const manualKmValue = Number(manualKm);
     const manualKmInvalid = manualKm.trim() !== '' && (!Number.isFinite(manualKmValue) || manualKmValue <= 0 || manualKmValue > 500);
-    // Pratinjau ongkir & total dari server (rumus sama dengan saat ACC)
     const [quote, setQuote] = useState<ApprovalQuote | null>(null);
     const [quoteLoading, setQuoteLoading] = useState(false);
 
     const mapContainerRef = useRef<HTMLDivElement>(null);
-    const mapInstanceRef = useRef<L.Map | null>(null);
-    const markerRef = useRef<L.Marker | null>(null);
-    const polylineRef = useRef<L.Polyline | null>(null);
+    const mapInstanceRef = useRef<google.maps.Map | null>(null);
+    const plantMarkerRef = useRef<google.maps.Marker | null>(null);
+    const markerRef = useRef<google.maps.Marker | null>(null);
+    const polylineRef = useRef<google.maps.Polyline | null>(null);
 
     const plantLat = Number(order.batching_plant?.lat) || -4.800;
     const plantLng = Number(order.batching_plant?.lng) || 119.550;
@@ -94,94 +103,155 @@ export function LocationVerificationCard({ order }: { order: OrderProps }) {
     const liveDistance = haversineKm(plantLat, plantLng, lat, lng);
     const isPositionChanged = Math.abs(lat - originalLat) > 0.0001 || Math.abs(lng - originalLng) > 0.0001;
 
-    // Initialize Leaflet Map
+    // Initialize Google Map
     useEffect(() => {
-        if (!mapContainerRef.current) {
-return;
-}
+        let cancelled = false;
+        const listeners: google.maps.MapsEventListener[] = [];
 
-        if (!mapInstanceRef.current) {
-            const map = L.map(mapContainerRef.current, {
-                center: [lat, lng],
-                zoom: 14,
-                zoomControl: true,
+        loadGoogleMaps()
+            .then(({ Map }) => {
+                if (cancelled || !mapContainerRef.current || mapInstanceRef.current) return;
+
+                const map = new Map(mapContainerRef.current, {
+                    center: { lat, lng },
+                    zoom: 14,
+                    mapTypeControl: false,
+                    streetViewControl: false,
+                    fullscreenControl: false,
+                    gestureHandling: 'greedy',
+                });
+
+                const infoWindow = new google.maps.InfoWindow();
+
+                // Plant Marker
+                const plantMarker = new google.maps.Marker({
+                    map,
+                    position: { lat: plantLat, lng: plantLng },
+                    title: order.batching_plant?.name || 'Batching Plant',
+                    icon: {
+                        url: makeCirclePinDataUrl('#0c1d37', 'BP'),
+                        scaledSize: new google.maps.Size(36, 36),
+                        anchor: new google.maps.Point(18, 18),
+                    },
+                });
+                listeners.push(
+                    plantMarker.addListener('click', () => {
+                        infoWindow.setContent(
+                            `<div style="font-size:12px;line-height:1.4"><b>${escapeHtml(order.batching_plant?.name || 'Batching Plant')}</b><br>Titik Asal Armada</div>`,
+                        );
+                        infoWindow.open({ map, anchor: plantMarker });
+                    }),
+                );
+                plantMarkerRef.current = plantMarker;
+
+                // Draggable Destination Marker for Big Truck Access
+                const destMarker = new google.maps.Marker({
+                    map,
+                    position: { lat, lng },
+                    draggable: true,
+                    title: 'Titik Bongkar Armada',
+                    icon: {
+                        url: makeCirclePinDataUrl('#d91424', 'TJ'),
+                        scaledSize: new google.maps.Size(38, 38),
+                        anchor: new google.maps.Point(19, 19),
+                    },
+                });
+
+                const openDestInfo = () => {
+                    infoWindow.setContent(
+                        '<div style="font-size:12px;line-height:1.4"><b>Titik Bongkar Armada</b><br>Geser pin ke titik jalan yang dapat dilalui truk mixer besar.</div>',
+                    );
+                    infoWindow.open({ map, anchor: destMarker });
+                };
+
+                openDestInfo();
+                listeners.push(destMarker.addListener('click', openDestInfo));
+
+                listeners.push(
+                    destMarker.addListener('dragend', () => {
+                        const pos = destMarker.getPosition();
+                        if (!pos) return;
+                        setLat(Number(pos.lat().toFixed(7)));
+                        setLng(Number(pos.lng().toFixed(7)));
+                    }),
+                );
+
+                // Click on map to reposition destination marker
+                listeners.push(
+                    map.addListener('click', (e: google.maps.MapMouseEvent) => {
+                        if (!e.latLng) return;
+                        const newLat = Number(e.latLng.lat().toFixed(7));
+                        const newLng = Number(e.latLng.lng().toFixed(7));
+                        setLat(newLat);
+                        setLng(newLng);
+                        destMarker.setPosition({ lat: newLat, lng: newLng });
+                    }),
+                );
+
+                markerRef.current = destMarker;
+
+                // Dashed Route Polyline
+                const polyline = new google.maps.Polyline({
+                    path: [
+                        { lat: plantLat, lng: plantLng },
+                        { lat, lng },
+                    ],
+                    strokeOpacity: 0,
+                    icons: [
+                        {
+                            icon: {
+                                path: 'M 0,-1 0,1',
+                                strokeOpacity: 0.85,
+                                strokeWeight: 3,
+                                strokeColor: '#ea580c',
+                                scale: 3,
+                            },
+                            offset: '0',
+                            repeat: '14px',
+                        },
+                    ],
+                    map,
+                });
+                polylineRef.current = polyline;
+
+                // Fit bounds
+                const bounds = new google.maps.LatLngBounds();
+                bounds.extend({ lat: plantLat, lng: plantLng });
+                bounds.extend({ lat, lng });
+                map.fitBounds(bounds, 40);
+
+                mapInstanceRef.current = map;
+                setMapError(null);
+            })
+            .catch((err: unknown) => {
+                if (cancelled) return;
+                setMapError(err instanceof Error ? err.message : 'Gagal memuat Google Maps.');
             });
 
-            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-                maxZoom: 19,
-                subdomains: ['a', 'b', 'c'],
-                attribution: '&copy; OpenStreetMap',
-            }).addTo(map);
-
-            // Plant Marker
-            const plantIcon = L.divIcon({
-                className: 'custom-plant-pin',
-                html: `<div style="background-color: #0c1d37; color: white; border-radius: 9999px; width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; font-weight: bold; border: 2px solid white; box-shadow: 0 4px 6px rgba(0,0,0,0.3); font-size: 14px;">🏭</div>`,
-                iconSize: [32, 32],
-                iconAnchor: [16, 16],
-            });
-
-            L.marker([plantLat, plantLng], { icon: plantIcon })
-                .bindPopup(`<b>${order.batching_plant?.name || 'Batching Plant'}</b><br>Titik Asal Armada`)
-                .addTo(map);
-
-            // Draggable Destination Marker for Big Truck Access
-            const destIcon = L.divIcon({
-                className: 'custom-dest-pin',
-                html: `<div style="background-color: #d91424; color: white; border-radius: 9999px; width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; font-weight: bold; border: 2px solid white; box-shadow: 0 4px 10px rgba(0,0,0,0.35); font-size: 15px; cursor: move;">🚚</div>`,
-                iconSize: [34, 34],
-                iconAnchor: [17, 17],
-            });
-
-            const marker = L.marker([lat, lng], {
-                draggable: true,
-                icon: destIcon,
-            }).addTo(map);
-
-            marker.bindPopup('<b>Titik Bongkar Armada</b><br>Geser pin ke titik jalan yang dapat dilalui truk mixer besar.').openPopup();
-
-            marker.on('dragend', () => {
-                const pos = marker.getLatLng();
-                const newLat = Number(pos.lat.toFixed(7));
-                const newLng = Number(pos.lng.toFixed(7));
-                setLat(newLat);
-                setLng(newLng);
-            });
-
-            // Map click to place marker
-            map.on('click', (e: L.LeafletMouseEvent) => {
-                const newLat = Number(e.latlng.lat.toFixed(7));
-                const newLng = Number(e.latlng.lng.toFixed(7));
-                setLat(newLat);
-                setLng(newLng);
-                marker.setLatLng([newLat, newLng]);
-            });
-
-            markerRef.current = marker;
-
-            // Route Polyline
-            const polyline = L.polyline(
-                [[plantLat, plantLng], [lat, lng]],
-                { color: '#ea580c', weight: 3, dashArray: '6, 8', opacity: 0.8 }
-            ).addTo(map);
-            polylineRef.current = polyline;
-
-            // Fit bounds
-            const bounds = L.latLngBounds([[plantLat, plantLng], [lat, lng]]);
-            map.fitBounds(bounds, { padding: [40, 40] });
-
-            mapInstanceRef.current = map;
-        }
+        return () => {
+            cancelled = true;
+            listeners.forEach((l) => l.remove());
+            plantMarkerRef.current?.setMap(null);
+            markerRef.current?.setMap(null);
+            polylineRef.current?.setMap(null);
+            plantMarkerRef.current = null;
+            markerRef.current = null;
+            polylineRef.current = null;
+            mapInstanceRef.current = null;
+        };
     }, []);
 
     // Update marker and polyline when lat/lng change
     useEffect(() => {
         if (markerRef.current) {
-            markerRef.current.setLatLng([lat, lng]);
+            markerRef.current.setPosition({ lat, lng });
         }
 
         if (polylineRef.current) {
-            polylineRef.current.setLatLngs([[plantLat, plantLng], [lat, lng]]);
+            polylineRef.current.setPath([
+                { lat: plantLat, lng: plantLng },
+                { lat, lng },
+            ]);
         }
     }, [lat, lng, plantLat, plantLng]);
 
@@ -234,7 +304,8 @@ return;
         setAddress(order.delivery_address || '');
 
         if (mapInstanceRef.current) {
-            mapInstanceRef.current.setView([originalLat, originalLng], 14);
+            mapInstanceRef.current.panTo({ lat: originalLat, lng: originalLng });
+            mapInstanceRef.current.setZoom(14);
         }
     };
 
@@ -252,14 +323,14 @@ return;
             },
             {
                 onFinish: () => setSubmitting(false),
-            }
+            },
         );
     };
 
     const handleReject = () => {
         if (!rejectionReason.trim()) {
-return;
-}
+            return;
+        }
 
         setSubmitting(true);
         router.post(
@@ -272,7 +343,7 @@ return;
                     setSubmitting(false);
                     setRejectModalOpen(false);
                 },
-            }
+            },
         );
     };
 
@@ -333,7 +404,7 @@ return;
             <div className="mb-4 rounded-xl bg-white border border-amber-200 p-3 text-xs text-slate-700 shadow-2xs flex items-start gap-2.5 dark:bg-slate-900 dark:border-slate-800 dark:text-slate-300">
                 <Info className="size-4 text-amber-600 shrink-0 mt-0.5" />
                 <div className="leading-relaxed">
-                    <strong>Petunjuk Sales / Approver:</strong> Bila titik pemesan berada di gang kecil, <strong>geser pin merah (🚚)</strong> pada peta ke pinggir jalan raya terdekat tempat truk mixer dapat parkir dan membongkar muatan (misal dengan talang cor atau pompa). Jarak dan ongkir akan otomatis terkalkulasi ulang saat di-ACC.
+                    <strong>Petunjuk Sales / Approver:</strong> Bila titik pemesan berada di gang kecil, <strong>geser pin merah (TJ)</strong> atau klik pada peta ke pinggir jalan raya terdekat tempat truk mixer dapat parkir dan membongkar muatan (misal dengan talang cor atau pompa). Jarak dan ongkir akan otomatis terkalkulasi ulang saat di-ACC.
                 </div>
             </div>
 
@@ -342,6 +413,15 @@ return;
                 <div className="lg:col-span-7">
                     <div className="overflow-hidden rounded-xl border border-slate-300 bg-slate-100 shadow-inner dark:border-slate-800 h-[360px] relative">
                         <div ref={mapContainerRef} className="w-full h-full z-0" />
+                        {mapError && (
+                            <div className="absolute inset-0 z-20 flex items-center justify-center bg-slate-900/75 p-4 text-center text-white">
+                                <div className="max-w-xs space-y-1.5">
+                                    <AlertTriangle className="mx-auto size-6 text-amber-400" />
+                                    <p className="text-xs font-bold">Google Maps Gagal Dimuat</p>
+                                    <p className="text-[11px] text-slate-200">{mapError}</p>
+                                </div>
+                            </div>
+                        )}
                         <div className="absolute bottom-2 left-2 z-10 rounded-lg bg-white/90 backdrop-blur-xs px-2.5 py-1 text-[11px] font-bold text-slate-800 border border-slate-200 shadow-xs flex items-center gap-2">
                             <span>Jarak Estimasi: <strong className="text-emerald-700">{liveDistance} km</strong></span>
                             {isPositionChanged && <span className="text-amber-600 font-extrabold">(Titik Disesuaikan)</span>}

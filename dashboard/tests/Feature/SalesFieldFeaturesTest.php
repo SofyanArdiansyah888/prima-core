@@ -310,6 +310,56 @@ class SalesFieldFeaturesTest extends TestCase
         $this->assertFalse($order->hasPendingCashPayment());
     }
 
+    public function test_sales_can_resubmit_cash_payment_after_rejection_and_verify(): void
+    {
+        Storage::fake('public');
+        $order = $this->placeOrder();
+        $salesToken = $this->sales->createToken('sales')->plainTextToken;
+        $this->withToken($salesToken)->postJson("/api/sales/v1/orders/{$order->uuid}/approve")->assertOk();
+        $order->refresh();
+
+        // Catatan tunai pertama
+        $this->withToken($salesToken)->post("/api/sales/v1/orders/{$order->uuid}/cash-payment", [
+            'amount' => (float) $order->total_price,
+            'photo' => UploadedFile::fake()->image('kuitansi-buram.jpg'),
+        ], ['Accept' => 'application/json'])->assertOk()
+            ->assertJsonPath('data.cash_payment.status', 'PENDING_VERIFICATION');
+
+        // Admin menolak pembayaran tunai
+        $this->actingAs($this->admin)->post(route('orders.cash-payment.reject', $order), ['reason' => 'Foto kuitansi buram'])
+            ->assertRedirect();
+
+        // Simulasikan payment_status sempat menjadi FAILED (mis. transaksi Midtrans sebelumnya expired)
+        $order->refresh();
+        $order->update(['payment_status' => 'FAILED']);
+
+        // Sales mencatat ulang pembayaran tunai
+        $this->app['auth']->forgetGuards();
+        $this->withToken($salesToken)->post("/api/sales/v1/orders/{$order->uuid}/cash-payment", [
+            'amount' => (float) $order->total_price,
+            'photo' => UploadedFile::fake()->image('kuitansi-jelas.jpg'),
+            'notes' => 'Foto kuitansi ulang',
+        ], ['Accept' => 'application/json'])->assertOk()
+            ->assertJsonPath('data.payment_method', 'CASH')
+            ->assertJsonPath('data.payment_status', 'PENDING')
+            ->assertJsonPath('data.cash_payment.status', 'PENDING_VERIFICATION')
+            ->assertJsonPath('data.cash_payment.rejection_reason', null);
+
+        $order->refresh();
+        $this->assertSame('PENDING', $order->payment_status);
+        $this->assertTrue($order->hasPendingCashPayment());
+        $this->assertNull($order->cash_rejection_reason);
+
+        // Keuangan memverifikasi catatan ulang -> LUNAS
+        $finance = User::factory()->create(['role' => UserRole::Keuangan, 'has_full_plant_access' => true]);
+        $this->actingAs($finance)->post(route('orders.cash-payment.verify', $order))->assertRedirect();
+
+        $order->refresh();
+        $this->assertSame('PAID', $order->payment_status);
+        $this->assertNotNull($order->cash_verified_at);
+        $this->assertSame($finance->id, $order->cash_verified_by_id);
+    }
+
     public function test_midtrans_item_details_include_concrete_pump_line(): void
     {
         $order = $this->placeOrder(pump: true);

@@ -4,7 +4,6 @@
 :root {
   color-scheme: light only;
 }
-@import "leaflet/dist/leaflet.css";
 
 @import "tailwindcss/theme.css" layer(theme);
 @import "tailwindcss/utilities.css";

@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { Customer } from '../domain/types';
-import { api, getToken, setToken, setUnauthorizedHandler } from './api';
+import { ApiError, api, getToken, setToken, setUnauthorizedHandler } from './api';
 
 type AuthContextValue = {
   token: string | null;
@@ -56,13 +56,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    api.me()
+    let cancelled = false;
+    const controller = new AbortController();
+
+    api.me(controller.signal)
       .then((response) => {
+        if (cancelled) return;
         localStorage.setItem(CUSTOMER_KEY, JSON.stringify(response.data));
         setCustomerState(response.data);
       })
-      .catch(() => clearSession())
-      .finally(() => setReady(true));
+      .catch((reason: unknown) => {
+        if (cancelled || controller.signal.aborted) return;
+        // Hanya hapus sesi bila server menolak token (401); gangguan jaringan/timeout sementara tidak boleh mengeluarkan user.
+        if (reason instanceof ApiError && reason.status === 401) {
+          clearSession();
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setReady(true);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, []);
 
   const value = useMemo<AuthContextValue>(() => ({

@@ -1,5 +1,5 @@
-import { useEffect, useState, useMemo } from 'react';
-import { IonIcon, useIonViewWillEnter, type RefresherEventDetail } from '@ionic/react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { IonIcon, type RefresherEventDetail } from '@ionic/react';
 import {
   businessOutline,
   chevronForwardOutline,
@@ -14,51 +14,71 @@ import {
   walletOutline,
 } from 'ionicons/icons';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { api } from '../../data/api';
 import { formatDate, formatQty, formatRupiah } from '../../domain/format';
 import { isOrderPriceVisible, orderStatusTone } from '../../domain/rules';
 import type { CustomerOrder } from '../../domain/types';
-import { BrandBar, Card, ErrorText, OrderCardSkeleton, Screen, StatusBadge, SyncIcon } from '../../shared/ui';
+import { BrandBar, Card, OrderCardSkeleton, Screen, StatusBadge, SyncIcon } from '../../shared/ui';
 
 type FilterTab = 'ALL' | 'PROCESSING' | 'COMPLETED' | 'CANCELLED';
 
 export default function OrdersPage() {
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const [orders, setOrders] = useState<CustomerOrder[]>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [activeFilter, setActiveFilter] = useState<FilterTab>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const loadOrders = async () => {
-    setLoading(true);
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const hasLoadedRef = useRef(false);
+
+  const loadOrders = useCallback(async (silent = false) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
+    if (!silent) setLoading(true);
+    else setRefreshing(true);
     setError('');
+
     try {
-      const response = await api.orders();
+      const response = await api.orders(1, controller.signal);
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
       setOrders(response?.data || []);
+      hasLoadedRef.current = true;
     } catch (reason) {
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
       setError(reason instanceof Error ? reason.message : 'Gagal memuat pesanan.');
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current && !controller.signal.aborted) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  };
-
-  useEffect(() => {
-    void loadOrders();
   }, []);
 
-  useIonViewWillEnter(() => {
-    void loadOrders();
-  });
+  useEffect(() => {
+    if (pathname !== '/tabs/orders') {
+      abortRef.current?.abort();
+      return;
+    }
+
+    void loadOrders(hasLoadedRef.current);
+
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [pathname, loadOrders]);
 
   const handlePullRefresh = async (event: CustomEvent<RefresherEventDetail>) => {
     try {
-      const response = await api.orders();
-      setOrders(response.data);
-      setError('');
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Gagal memperbarui data.');
+      await loadOrders(true);
     } finally {
       event.detail.complete();
     }
@@ -122,11 +142,11 @@ export default function OrdersPage() {
               <span className="text-[11px] font-medium text-slate-500">Pantau progres pengiriman proyek</span>
               <button
                 type="button"
-                onClick={() => void loadOrders()}
-                disabled={loading}
+                onClick={() => void loadOrders(hasLoadedRef.current)}
+                disabled={loading || refreshing}
                 className="flex items-center gap-1 rounded-lg bg-slate-100 hover:bg-slate-200 px-2 py-0.5 text-[11px] font-bold text-[#0c1d37] transition-all cursor-pointer disabled:opacity-50"
               >
-                <SyncIcon spinning={loading} className="size-3.5" />
+                <SyncIcon spinning={loading || refreshing} className="size-3.5" />
                 <span>Sinkron</span>
               </button>
             </div>
@@ -135,7 +155,18 @@ export default function OrdersPage() {
       )}
     >
       <div className="space-y-3 px-4 py-4 pb-24">
-        <ErrorText>{error}</ErrorText>
+        {error && (
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-[#d91424]">
+            <span className="font-semibold">{error}</span>
+            <button
+              type="button"
+              onClick={() => void loadOrders(false)}
+              className="shrink-0 rounded-lg bg-[#d91424] px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
+            >
+              Coba Lagi
+            </button>
+          </div>
+        )}
 
         {/* SEARCH BAR & FILTER TABS */}
         <div className="space-y-2.5">

@@ -11,9 +11,6 @@ export const GPS_MAP_VIEW_ZOOM = 17;
  */
 export const GPS_MAP_MAX_ZOOM = 21;
 
-/** Tile OSM hanya tersedia s.d. z19; di atasnya Leaflet memperbesar tile z19. */
-export const OSM_MAX_NATIVE_ZOOM = 19;
-
 /** Selalu minta fix GPS baru (bukan cache) dengan akurasi tinggi. */
 export const HIGH_ACCURACY_OPTIONS: PositionOptions = {
   enableHighAccuracy: true,

@@ -1,8 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
-import { IonIcon, useIonViewWillEnter, useIonViewWillLeave } from '@ionic/react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { IonIcon, type RefresherEventDetail } from '@ionic/react';
 import {
   alertCircleOutline,
-  callOutline,
   checkmarkCircleOutline,
   closeOutline,
   cubeOutline,
@@ -11,9 +10,8 @@ import {
   navigateOutline,
   refreshOutline,
   shieldCheckmarkOutline,
-  timeOutline,
 } from 'ionicons/icons';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { getStaffUser, staffApi } from '../../data/staffApi';
 import type { DriverDeliverySummary, StaffUser } from '../../domain/types';
 import { Card, Screen, SitePhotoCapture } from '../../shared/ui';
@@ -29,11 +27,13 @@ const VEHICLE_LABEL: Record<string, string> = {
 
 export default function DriverDeliveriesPage() {
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const [user, setUser] = useState<StaffUser | null>(() => getStaffUser());
   const [tab, setTab] = useState<'active' | 'completed'>('active');
   const [deliveries, setDeliveries] = useState<DriverDeliverySummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState('');
 
   // Complete Delivery Modal State
   const [selectedSj, setSelectedSj] = useState<DriverDeliverySummary | null>(null);
@@ -42,50 +42,72 @@ export default function DriverDeliveriesPage() {
   const [submitting, setSubmitting] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
 
-  // Lokasi GPS sopir (akurasi tinggi) sebagai titik awal rute Google Maps.
-  const [pageVisible, setPageVisible] = useState(true);
-  useIonViewWillLeave(() => setPageVisible(false));
-  const { position: gps } = useLiveGpsPosition(pageVisible && tab === 'active');
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const hasLoadedTabRef = useRef<'active' | 'completed' | null>(null);
 
-  const fetchDeliveries = async (silent = false) => {
+  // Lokasi GPS sopir (akurasi tinggi) sebagai titik awal rute Google Maps.
+  const pageActive = pathname === '/driver/deliveries';
+  const { position: gps } = useLiveGpsPosition(pageActive && tab === 'active');
+
+  const fetchDeliveries = useCallback(async (targetTab: 'active' | 'completed', silent = false) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
     if (!silent) setLoading(true);
     else setRefreshing(true);
+    setError('');
 
     try {
-      const res = await staffApi.getDriverDeliveries(tab);
-      setDeliveries(res.data);
-    } catch {
-      // handled
+      const res = await staffApi.getDriverDeliveries(targetTab, controller.signal);
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
+      setDeliveries(res.data ?? []);
+      hasLoadedTabRef.current = targetTab;
+    } catch (reason) {
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
+      setError(reason instanceof Error ? reason.message : 'Gagal memuat surat jalan armada.');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (reqId === reqIdRef.current && !controller.signal.aborted) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  };
+  }, []);
 
-  // IonRouterOutlet menyimpan halaman yang pernah dibuka, jadi useEffect mount tidak jalan
-  // lagi setelah logout → login ulang. Cek sesi & muat data setiap kali halaman dimasuki.
-  useIonViewWillEnter(() => {
+  // Muat ulang deterministik saat rute /driver/deliveries aktif (mount pertama, logout -> login ulang) atau ganti tab.
+  useEffect(() => {
+    if (!pageActive) {
+      abortRef.current?.abort();
+      return;
+    }
+
     const current = getStaffUser();
     if (!current || current.role !== 'driver') {
       navigate('/login', { replace: true });
       return;
     }
     setUser(current);
-    setPageVisible(true);
-    void fetchDeliveries();
-  }, [tab]);
 
-  // Ganti tab: muat ulang (render pertama sudah ditangani useIonViewWillEnter).
-  const tabInitialized = useRef(false);
-  useEffect(() => {
-    if (!tabInitialized.current) {
-      tabInitialized.current = true;
-      return;
+    const silent = hasLoadedTabRef.current === tab;
+    void fetchDeliveries(tab, silent);
+
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [pageActive, tab, fetchDeliveries, navigate]);
+
+  const handlePullRefresh = async (event: CustomEvent<RefresherEventDetail>) => {
+    try {
+      await fetchDeliveries(tab, true);
+    } finally {
+      event.detail.complete();
     }
-    void fetchDeliveries();
-  }, [tab]);
+  };
 
   const handleLogout = () => {
+    hasLoadedTabRef.current = null;
     staffApi.logoutStaff();
     navigate('/login', { replace: true });
   };
@@ -107,7 +129,7 @@ export default function DriverDeliveriesPage() {
 
       setToastMessage(res.message || 'Pengantaran berhasil diselesaikan.');
       setSelectedSj(null);
-      void fetchDeliveries(true);
+      void fetchDeliveries(tab, true);
       setTimeout(() => setToastMessage(''), 3500);
     } catch (e: any) {
       alert(e.message || 'Gagal menyelesaikan pengantaran.');
@@ -117,7 +139,7 @@ export default function DriverDeliveriesPage() {
   };
 
   return (
-    <Screen>
+    <Screen onRefresh={handlePullRefresh}>
       {/* Top Header Bar */}
       <div className="sticky top-0 z-40 border-b border-slate-200 bg-[#0c1d37] px-4 py-3 text-white shadow-md">
         <div className="flex items-center justify-between">
@@ -185,13 +207,29 @@ export default function DriverDeliveriesPage() {
           <span>{deliveries.length} Surat Jalan ditugaskan</span>
           <button
             type="button"
-            onClick={() => void fetchDeliveries(true)}
+            onClick={() => void fetchDeliveries(tab, hasLoadedTabRef.current === tab)}
             className="flex items-center gap-1 font-semibold text-[#0c1d37] hover:underline"
           >
-            <IonIcon icon={refreshOutline} className={`text-sm ${refreshing ? 'animate-spin' : ''}`} />
+            <IonIcon icon={refreshOutline} className={`text-sm ${refreshing || loading ? 'animate-spin' : ''}`} />
             <span>Segarkan</span>
           </button>
         </div>
+
+        {error && (
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-[#d91424]">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <IonIcon icon={alertCircleOutline} className="text-base shrink-0" />
+              <span className="font-semibold">{error}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void fetchDeliveries(tab, false)}
+              className="shrink-0 rounded-lg bg-[#d91424] px-2.5 py-1 text-[11px] font-bold text-white"
+            >
+              Coba Lagi
+            </button>
+          </div>
+        )}
 
         {loading ? (
           <div className="py-16 text-center text-xs text-slate-500">
