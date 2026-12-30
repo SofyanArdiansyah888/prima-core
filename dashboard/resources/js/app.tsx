@@ -1,4 +1,4 @@
-import { createInertiaApp } from '@inertiajs/react';
+import { createInertiaApp, router } from '@inertiajs/react';
 import { Toaster } from '@/components/ui/sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { UpdateNotice } from '@/components/update-notice';
@@ -38,6 +38,15 @@ createInertiaApp({
     progress: {
         color: '#4B5563',
     },
+});
+
+// Menu sidebar memakai `prefetch`, yang menyimpan halaman di cache ±30 detik. Setelah simpan /
+// ubah / hapus (request non-GET), buang semua cache itu agar halaman list yang dibuka berikutnya
+// memuat data terbaru dari server, bukan salinan lama.
+router.on('finish', (event) => {
+    if (event.detail.visit.method !== 'get') {
+        router.flushAll();
+    }
 });
 
 // This will set light / dark mode on load...
