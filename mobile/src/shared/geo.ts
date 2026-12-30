@@ -22,12 +22,28 @@ function toGps(pos: GeolocationPosition): GpsPosition {
   return { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy };
 }
 
+/** Batas akurasi (meter) di atas mana lokasi dianggap kasar (IP/BTS, bukan GPS satelit). */
+export const POOR_GPS_ACCURACY_M = 250;
+
+export function formatAccuracy(meters: number): string {
+  const rounded = Math.round(meters);
+  if (rounded >= 1000) {
+    return `${(rounded / 1000).toFixed(1)} km`;
+  }
+  return `${rounded} m`;
+}
+
 /**
  * Ambil satu posisi GPS seakurat mungkin: pantau fix selama `timeoutMs` dan
  * kembalikan yang akurasinya terbaik, atau langsung selesai bila sudah
- * mencapai `desiredAccuracy` meter. Null bila GPS tidak tersedia / ditolak.
+ * mencapai `desiredAccuracy` meter. Opsional `onProgress` dipanggil setiap
+ * kali didapat fix yang lebih akurat. Null bila GPS tidak tersedia / ditolak.
  */
-export function getAccuratePosition(desiredAccuracy = 15, timeoutMs = 15000): Promise<GpsPosition | null> {
+export function getAccuratePosition(
+  desiredAccuracy = 15,
+  timeoutMs = 15000,
+  onProgress?: (pos: GpsPosition) => void,
+): Promise<GpsPosition | null> {
   return new Promise((resolve) => {
     if (!('geolocation' in navigator)) {
       resolve(null);
@@ -48,7 +64,10 @@ export function getAccuratePosition(desiredAccuracy = 15, timeoutMs = 15000): Pr
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
         const p = toGps(pos);
-        if (!best || p.accuracy < best.accuracy) best = p;
+        if (!best || p.accuracy < best.accuracy) {
+          best = p;
+          onProgress?.(p);
+        }
         if (p.accuracy <= desiredAccuracy) finish();
       },
       (err) => {
