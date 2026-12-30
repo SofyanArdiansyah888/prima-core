@@ -19,7 +19,7 @@ import {
   TextArea, 
   TextInput 
 } from '../../shared/ui';
-import { DeliveryMapPicker, type DeliveryLocation } from './DeliveryMapPicker';
+import { DeliveryMapPicker, isCoordinateText, type DeliveryLocation } from './DeliveryMapPicker';
 
 export interface SavedDeliveryAddress {
   projectTitle: string;
@@ -53,7 +53,9 @@ export default function SelectAddressPage() {
   const [projectTitle, setProjectTitle] = useState(
     saved?.projectTitle || (customer?.name ? `Proyek ${customer.name}` : '')
   );
-  const [address, setAddress] = useState(saved?.address || '');
+  const [address, setAddress] = useState(
+    saved?.address && !isCoordinateText(saved.address) ? saved.address : ''
+  );
   const [lat, setLat] = useState<number>(saved?.lat ?? -5.1477);
   const [lng, setLng] = useState<number>(saved?.lng ?? 119.4327);
   const [error, setError] = useState('');
@@ -61,9 +63,9 @@ export default function SelectAddressPage() {
   const handleLocationChange = useCallback((loc: DeliveryLocation) => {
     setLat(loc.lat);
     setLng(loc.lng);
-    if (loc.roadAddress) {
+    if (loc.roadAddress && !isCoordinateText(loc.roadAddress)) {
       setAddress(loc.roadAddress);
-    } else if (loc.areaName) {
+    } else if (loc.areaName && !isCoordinateText(loc.areaName)) {
       setAddress(loc.areaName);
     }
   }, []);

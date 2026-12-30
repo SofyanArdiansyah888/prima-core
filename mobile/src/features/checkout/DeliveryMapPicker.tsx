@@ -10,7 +10,10 @@ import {
 import {
   GPS_MAP_MAX_ZOOM,
   GPS_MAP_VIEW_ZOOM,
+  POOR_GPS_ACCURACY_M,
+  formatAccuracy,
   getAccuratePosition,
+  type GpsPosition,
 } from '../../shared/geo';
 import {
   loadGoogleGeocoding,
@@ -42,39 +45,62 @@ export type SearchResultItem = {
   prediction: google.maps.places.PlacePrediction;
 };
 
+/** Batas wilayah pencarian alamat: Pulau Sulawesi (seluruh 6 provinsi). */
+const SULAWESI_BOUNDS: google.maps.LatLngBoundsLiteral = {
+  south: -6.85,
+  west: 118.65,
+  north: 2.2,
+  east: 125.6,
+};
+
+const COORD_ONLY_RE = /^\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*$/;
+
+export function isCoordinateText(value?: string | null): boolean {
+  return Boolean(value && COORD_ONLY_RE.test(value));
+}
+
+function isPlusCodeOnly(value: string): boolean {
+  return /^[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,3}\b/.test(value.trim());
+}
+
 async function reverseGeocodeWithGoogle(
   geocoder: google.maps.Geocoder,
   latitude: number,
   longitude: number,
-): Promise<{ shortName: string; fullName: string }> {
+): Promise<{ shortName: string; fullName: string } | null> {
   try {
     const response = await geocoder.geocode({ location: { lat: latitude, lng: longitude } });
-    const first = response.results?.[0];
-    if (first) {
-      const fullName = first.formatted_address || '';
-      const components = first.address_components || [];
-      const findComponent = (...types: string[]) =>
-        components.find((c) => types.some((t) => c.types.includes(t)))?.long_name || '';
+    const results = response.results ?? [];
+    if (results.length === 0) return null;
 
-      const road = findComponent('route', 'neighborhood', 'sublocality_level_2', 'sublocality_level_1', 'sublocality');
-      const city = findComponent('administrative_area_level_3', 'administrative_area_level_2', 'locality', 'administrative_area_level_1');
-      const shortParts = [road, city].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
-      const shortName =
-        shortParts.join(', ') ||
-        fullName.split(',').slice(0, 2).join(', ').trim() ||
-        `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`;
+    // Utamakan hasil yang punya nama jalan/wilayah jelas (bukan hanya Plus Code)
+    const best =
+      results.find((r) => r.formatted_address && !isPlusCodeOnly(r.formatted_address)) ??
+      results[0];
 
-      return {
-        shortName,
-        fullName: fullName || shortName,
-      };
+    const fullName = (best.formatted_address || '').trim();
+    if (!fullName || isCoordinateText(fullName)) return null;
+
+    const components = best.address_components || [];
+    const findComponent = (...types: string[]) =>
+      components.find((c) => types.some((t) => c.types.includes(t)))?.long_name || '';
+
+    const road = findComponent('route', 'neighborhood', 'sublocality_level_2', 'sublocality_level_1', 'sublocality');
+    const city = findComponent('administrative_area_level_3', 'administrative_area_level_2', 'locality', 'administrative_area_level_1');
+    const shortParts = [road, city].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
+    const shortName =
+      shortParts.join(', ') ||
+      fullName.split(',').slice(0, 2).join(', ').trim();
+
+    if (!shortName || isCoordinateText(shortName)) {
+      return { shortName: fullName, fullName };
     }
-  } catch {
-    // Fallback ke koordinat bila geocoder gagal/kuota habis
-  }
 
-  const coordStr = `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`;
-  return { shortName: coordStr, fullName: coordStr };
+    return { shortName, fullName };
+  } catch (err) {
+    console.warn('[DeliveryMapPicker] Google reverse geocode gagal:', err);
+    return null;
+  }
 }
 
 export function DeliveryMapPicker({
@@ -107,6 +133,9 @@ export function DeliveryMapPicker({
   const lastEmittedCoordsRef = useRef<{ lat: number; lng: number }>({ lat, lng });
   const geocodeReqIdRef = useRef(0);
   const searchReqIdRef = useRef(0);
+  const autoLocateRef = useRef(autoLocate);
+  const pendingGpsRef = useRef<{ pos: GpsPosition; auto: boolean } | null>(null);
+  const locateReqIdRef = useRef(0);
 
   // Search state
   const [searchQuery, setSearchQuery] = useState('');
@@ -119,10 +148,12 @@ export function DeliveryMapPicker({
   const [mapError, setMapError] = useState('');
   const [locating, setLocating] = useState(false);
   const [geocoding, setGeocoding] = useState(false);
+  const [geocodeError, setGeocodeError] = useState('');
   const [isMovingMap, setIsMovingMap] = useState(false);
   const [currentArea, setCurrentArea] = useState<string>('');
   const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
   const [gpsError, setGpsError] = useState('');
+  const [gpsWarning, setGpsWarning] = useState('');
 
   // Close search dropdown on click outside
   useEffect(() => {
@@ -135,35 +166,46 @@ export function DeliveryMapPicker({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Reverse geocode lat/lng using Google Geocoder
+  // Reverse geocode lat/lng using Google Geocoder only (never fill address with coordinates)
   const fetchAddressFromCoords = useCallback(async (latitude: number, longitude: number) => {
     const reqId = ++geocodeReqIdRef.current;
     setGeocoding(true);
+    setGeocodeError('');
     try {
       if (!geocoderRef.current) {
         const { Geocoder } = await loadGoogleGeocoding();
         geocoderRef.current = new Geocoder();
       }
       const result = await reverseGeocodeWithGoogle(geocoderRef.current, latitude, longitude);
+
       if (reqId !== geocodeReqIdRef.current) return;
-      setCurrentArea(result.shortName);
+
       lastEmittedCoordsRef.current = { lat: latitude, lng: longitude };
+      if (result) {
+        setCurrentArea(result.shortName);
+        onChangeRef.current({
+          lat: latitude,
+          lng: longitude,
+          areaName: result.shortName,
+          roadAddress: result.fullName,
+        });
+      } else {
+        setCurrentArea('');
+        setGeocodeError('Alamat jalan belum dapat dibaca dari Google Geocoding. Ketik alamat lengkap secara manual di bawah.');
+        onChangeRef.current({
+          lat: latitude,
+          lng: longitude,
+        });
+      }
+    } catch (err) {
+      console.warn('[DeliveryMapPicker] Google Geocoding error:', err);
+      if (reqId !== geocodeReqIdRef.current) return;
+      lastEmittedCoordsRef.current = { lat: latitude, lng: longitude };
+      setCurrentArea('');
+      setGeocodeError('Alamat jalan belum dapat dibaca dari Google Geocoding. Ketik alamat lengkap secara manual di bawah.');
       onChangeRef.current({
         lat: latitude,
         lng: longitude,
-        areaName: result.shortName,
-        roadAddress: result.fullName,
-      });
-    } catch {
-      if (reqId !== geocodeReqIdRef.current) return;
-      const coordStr = `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`;
-      setCurrentArea(coordStr);
-      lastEmittedCoordsRef.current = { lat: latitude, lng: longitude };
-      onChangeRef.current({
-        lat: latitude,
-        lng: longitude,
-        areaName: coordStr,
-        roadAddress: coordStr,
       });
     } finally {
       if (reqId === geocodeReqIdRef.current) {
@@ -200,10 +242,8 @@ export function DeliveryMapPicker({
         includedRegionCodes: ['id'],
         language: 'id',
         region: 'ID',
-        locationBias: {
-          center: { lat: latRef.current, lng: lngRef.current },
-          radius: 50000,
-        },
+        locationRestriction: SULAWESI_BOUNDS,
+        origin: { lat: latRef.current, lng: lngRef.current },
         sessionToken: sessionTokenRef.current,
       });
 
@@ -255,6 +295,65 @@ export function DeliveryMapPicker({
 
     return () => clearTimeout(timer);
   }, [searchQuery, executeSearch]);
+
+  const applyGpsPosition = useCallback(
+    (map: google.maps.Map, pos: GpsPosition, auto: boolean, isFinal: boolean) => {
+      setGpsAccuracy(pos.accuracy);
+      if (!accuracyCircleRef.current) {
+        accuracyCircleRef.current = new google.maps.Circle({
+          map,
+          center: { lat: pos.lat, lng: pos.lng },
+          radius: pos.accuracy,
+          strokeColor: pos.accuracy > POOR_GPS_ACCURACY_M ? '#d97706' : '#2563eb',
+          strokeWeight: 1,
+          fillColor: pos.accuracy > POOR_GPS_ACCURACY_M ? '#f59e0b' : '#3b82f6',
+          fillOpacity: 0.12,
+          clickable: false,
+        });
+      } else {
+        accuracyCircleRef.current.setCenter({ lat: pos.lat, lng: pos.lng });
+        accuracyCircleRef.current.setRadius(pos.accuracy);
+        accuracyCircleRef.current.setOptions({
+          strokeColor: pos.accuracy > POOR_GPS_ACCURACY_M ? '#d97706' : '#2563eb',
+          fillColor: pos.accuracy > POOR_GPS_ACCURACY_M ? '#f59e0b' : '#3b82f6',
+        });
+      }
+
+      const isPoor = pos.accuracy > POOR_GPS_ACCURACY_M;
+      const targetZoom = pos.accuracy > 1500 ? 13 : pos.accuracy > 500 ? 15 : GPS_MAP_VIEW_ZOOM;
+
+      if (isFinal) {
+        if (isPoor) {
+          setGpsWarning(
+            `Akurasi lokasi perangkat rendah (±${formatAccuracy(pos.accuracy)}, kemungkinan dari jaringan/IP bukan GPS). Geser pin manual atau cari alamat di kolom pencarian agar titik tepat.`,
+          );
+        } else {
+          setGpsWarning('');
+        }
+      }
+
+      lastEmittedCoordsRef.current = { lat: pos.lat, lng: pos.lng };
+      // Jangan reverse-geocode untuk fix sementara atau autoLocate dengan akurasi sangat buruk (>500 m)
+      const shouldSkipGeocode = !isFinal || (auto && pos.accuracy > 500);
+      suppressNextIdleRef.current = shouldSkipGeocode;
+
+      if (auto) {
+        map.setCenter({ lat: pos.lat, lng: pos.lng });
+      } else {
+        map.panTo({ lat: pos.lat, lng: pos.lng });
+      }
+      map.setZoom(targetZoom);
+
+      if (isFinal && !shouldSkipGeocode) {
+        // Pastikan alamat diperbarui meskipun map center tidak berubah signifikan
+        void fetchAddressFromCoords(pos.lat, pos.lng);
+      } else if (isFinal && shouldSkipGeocode) {
+        // Tetap sinkronkan koordinat ke parent tanpa menimpa alamat teks dengan lokasi yang meleset jauh
+        onChangeRef.current({ lat: pos.lat, lng: pos.lng });
+      }
+    },
+    [fetchAddressFromCoords],
+  );
 
   // Initialize Google Map ONCE on mount
   useEffect(() => {
@@ -315,6 +414,20 @@ export function DeliveryMapPicker({
 
         mapInstanceRef.current = map;
         setMapError('');
+
+        // Jika autoLocate aktif, tunda reverse-geocode default agar tidak menimpa alamat sebelum GPS selesai
+        if (autoLocateRef.current && !userDraggedRef.current) {
+          suppressNextIdleRef.current = true;
+        }
+
+        // Terapkan hasil GPS yang mungkin sudah selesai lebih dulu sebelum peta siap
+        if (pendingGpsRef.current) {
+          const pending = pendingGpsRef.current;
+          pendingGpsRef.current = null;
+          if (!(pending.auto && userDraggedRef.current)) {
+            applyGpsPosition(map, pending.pos, pending.auto, true);
+          }
+        }
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -328,7 +441,7 @@ export function DeliveryMapPicker({
       accuracyCircleRef.current = null;
       mapInstanceRef.current = null;
     };
-  }, [fetchAddressFromCoords]);
+  }, [fetchAddressFromCoords, applyGpsPosition]);
 
   // Update map center ONLY when prop coordinates change externally
   useEffect(() => {
@@ -397,48 +510,46 @@ export function DeliveryMapPicker({
 
   /**
    * Pindahkan pin ke lokasi GPS perangkat. Menunggu fix akurasi tinggi (≤15 m,
-   * maks 12 dtk) lalu memakai hasil terbaik; lingkar biru = radius akurasi GPS.
+   * maks 20 dtk) sambil memperbarui peta secara progresif saat fix makin akurat;
+   * lingkar biru/kuning = radius akurasi GPS.
    */
-  const locateMe = useCallback(async (auto: boolean) => {
-    setLocating(true);
-    setGpsError('');
-    const pos = await getAccuratePosition(15, 12000);
-    setLocating(false);
+  const locateMe = useCallback(
+    async (auto: boolean) => {
+      const reqId = ++locateReqIdRef.current;
+      setLocating(true);
+      setGpsError('');
+      setGpsWarning('');
 
-    const map = mapInstanceRef.current;
-    if (!map) return;
-    if (!pos) {
-      setGpsError('Lokasi GPS tidak didapat. Aktifkan GPS & izin lokasi, atau geser pin manual.');
-      return;
-    }
-    if (auto && userDraggedRef.current) return;
-
-    setGpsAccuracy(pos.accuracy);
-    if (!accuracyCircleRef.current) {
-      accuracyCircleRef.current = new google.maps.Circle({
-        map,
-        center: { lat: pos.lat, lng: pos.lng },
-        radius: pos.accuracy,
-        strokeColor: '#2563eb',
-        strokeWeight: 1,
-        fillColor: '#3b82f6',
-        fillOpacity: 0.12,
-        clickable: false,
+      const pos = await getAccuratePosition(15, 20000, (progressPos) => {
+        if (reqId !== locateReqIdRef.current) return;
+        if (auto && userDraggedRef.current) return;
+        const map = mapInstanceRef.current;
+        if (map) {
+          applyGpsPosition(map, progressPos, auto, false);
+        } else {
+          setGpsAccuracy(progressPos.accuracy);
+        }
       });
-    } else {
-      accuracyCircleRef.current.setCenter({ lat: pos.lat, lng: pos.lng });
-      accuracyCircleRef.current.setRadius(pos.accuracy);
-    }
 
-    lastEmittedCoordsRef.current = { lat: pos.lat, lng: pos.lng };
-    suppressNextIdleRef.current = false;
-    if (auto) {
-      map.setCenter({ lat: pos.lat, lng: pos.lng });
-    } else {
-      map.panTo({ lat: pos.lat, lng: pos.lng });
-    }
-    map.setZoom(GPS_MAP_VIEW_ZOOM);
-  }, []);
+      if (reqId !== locateReqIdRef.current) return;
+      setLocating(false);
+
+      if (!pos) {
+        setGpsError('Lokasi GPS tidak didapat. Aktifkan GPS & izin lokasi, atau geser pin manual.');
+        return;
+      }
+      if (auto && userDraggedRef.current) return;
+
+      const map = mapInstanceRef.current;
+      if (!map) {
+        pendingGpsRef.current = { pos, auto };
+        return;
+      }
+
+      applyGpsPosition(map, pos, auto, true);
+    },
+    [applyGpsPosition],
+  );
 
   const handleLocateMe = () => {
     void locateMe(false);
@@ -616,21 +727,35 @@ export function DeliveryMapPicker({
                 ? 'Menggeser peta...'
                 : geocoding
                 ? 'Menentukan alamat...'
-                : currentArea || `${lat.toFixed(6)}, ${lng.toFixed(6)}`}
+                : currentArea || 'Geser pin atau cari alamat'}
             </span>
           </div>
           <span className="shrink-0 text-right text-[10px] font-mono text-slate-400 leading-tight">
             {lat.toFixed(6)}, {lng.toFixed(6)}
             {gpsAccuracy !== null && (
-              <span className="block font-sans font-semibold text-blue-600">GPS ±{Math.round(gpsAccuracy)} m</span>
+              <span
+                className={`block font-sans font-semibold ${
+                  gpsAccuracy > POOR_GPS_ACCURACY_M ? 'text-amber-600' : 'text-blue-600'
+                }`}
+              >
+                GPS ±{formatAccuracy(gpsAccuracy)}
+              </span>
             )}
           </span>
         </div>
       </div>
 
       {locating && (
-        <p className="text-[11px] font-semibold text-blue-600">Mencari lokasi GPS akurat...</p>
+        <p className="text-[11px] font-semibold text-blue-600">
+          Mencari lokasi GPS akurat{gpsAccuracy !== null ? ` (saat ini ±${formatAccuracy(gpsAccuracy)})` : ''}...
+        </p>
       )}
+      {gpsWarning && (
+        <p className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800">
+          {gpsWarning}
+        </p>
+      )}
+      {geocodeError && <p className="text-[11px] font-semibold text-amber-700">{geocodeError}</p>}
       {gpsError && <p className="text-[11px] font-semibold text-[#d91424]">{gpsError}</p>}
     </div>
   );
