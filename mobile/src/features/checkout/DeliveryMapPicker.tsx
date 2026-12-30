@@ -68,39 +68,47 @@ async function reverseGeocodeWithGoogle(
   latitude: number,
   longitude: number,
 ): Promise<{ shortName: string; fullName: string } | null> {
-  try {
-    const response = await geocoder.geocode({ location: { lat: latitude, lng: longitude } });
-    const results = response.results ?? [];
-    if (results.length === 0) return null;
+  const response = await geocoder.geocode({ location: { lat: latitude, lng: longitude } });
+  const results = response.results ?? [];
+  if (results.length === 0) return null;
 
-    // Utamakan hasil yang punya nama jalan/wilayah jelas (bukan hanya Plus Code)
-    const best =
-      results.find((r) => r.formatted_address && !isPlusCodeOnly(r.formatted_address)) ??
-      results[0];
+  // Utamakan hasil yang punya nama jalan/wilayah jelas (bukan hanya Plus Code)
+  const best =
+    results.find((r) => r.formatted_address && !isPlusCodeOnly(r.formatted_address)) ??
+    results[0];
 
-    const fullName = (best.formatted_address || '').trim();
-    if (!fullName || isCoordinateText(fullName)) return null;
+  const fullName = (best.formatted_address || '').trim();
+  if (!fullName || isCoordinateText(fullName)) return null;
 
-    const components = best.address_components || [];
-    const findComponent = (...types: string[]) =>
-      components.find((c) => types.some((t) => c.types.includes(t)))?.long_name || '';
+  const components = best.address_components || [];
+  const findComponent = (...types: string[]) =>
+    components.find((c) => types.some((t) => c.types.includes(t)))?.long_name || '';
 
-    const road = findComponent('route', 'neighborhood', 'sublocality_level_2', 'sublocality_level_1', 'sublocality');
-    const city = findComponent('administrative_area_level_3', 'administrative_area_level_2', 'locality', 'administrative_area_level_1');
-    const shortParts = [road, city].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
-    const shortName =
-      shortParts.join(', ') ||
-      fullName.split(',').slice(0, 2).join(', ').trim();
+  const road = findComponent('route', 'neighborhood', 'sublocality_level_2', 'sublocality_level_1', 'sublocality');
+  const city = findComponent('administrative_area_level_3', 'administrative_area_level_2', 'locality', 'administrative_area_level_1');
+  const shortParts = [road, city].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
+  const shortName =
+    shortParts.join(', ') ||
+    fullName.split(',').slice(0, 2).join(', ').trim();
 
-    if (!shortName || isCoordinateText(shortName)) {
-      return { shortName: fullName, fullName };
-    }
-
-    return { shortName, fullName };
-  } catch (err) {
-    console.warn('[DeliveryMapPicker] Google reverse geocode gagal:', err);
-    return null;
+  if (!shortName || isCoordinateText(shortName)) {
+    return { shortName: fullName, fullName };
   }
+
+  return { shortName, fullName };
+}
+
+function formatGeocodeErrorMessage(err: unknown): string {
+  const raw = (err instanceof Error ? err.message : String(err ?? '')).trim();
+  if (/REQUEST_DENIED|not authorized|API.*disabled/i.test(raw)) {
+    return 'Google Geocoding API ditolak oleh API key (cek API restrictions di Credentials GCP). Ketik alamat manual di bawah.';
+  }
+  if (/OVER_QUERY_LIMIT/i.test(raw)) {
+    return 'Kuota Google Geocoding API habis sementara. Ketik alamat lengkap secara manual di bawah.';
+  }
+  return raw
+    ? `Alamat jalan belum dapat dibaca dari Google Geocoding (${raw.slice(0, 120)}). Ketik alamat manual di bawah.`
+    : 'Alamat jalan belum dapat dibaca dari Google Geocoding. Ketik alamat lengkap secara manual di bawah.';
 }
 
 export function DeliveryMapPicker({
@@ -202,7 +210,7 @@ export function DeliveryMapPicker({
       if (reqId !== geocodeReqIdRef.current) return;
       lastEmittedCoordsRef.current = { lat: latitude, lng: longitude };
       setCurrentArea('');
-      setGeocodeError('Alamat jalan belum dapat dibaca dari Google Geocoding. Ketik alamat lengkap secara manual di bawah.');
+      setGeocodeError(formatGeocodeErrorMessage(err));
       onChangeRef.current({
         lat: latitude,
         lng: longitude,
@@ -379,6 +387,9 @@ export function DeliveryMapPicker({
           map.addListener('dragstart', () => {
             userDraggedRef.current = true;
             isUserDraggingRef.current = true;
+            suppressNextIdleRef.current = false;
+            setGeocodeError('');
+            setGpsWarning('');
             setIsMovingMap(true);
           }),
         );
@@ -494,6 +505,8 @@ export function DeliveryMapPicker({
 
       setCurrentArea(areaName);
       setSearchQuery(areaName);
+      setGeocodeError('');
+      setGpsWarning('');
 
       onChangeRef.current({
         lat: nextLat,
