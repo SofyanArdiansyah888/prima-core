@@ -1,18 +1,22 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import L from 'leaflet';
 import { IonIcon } from '@ionic/react';
-import { 
-  closeCircleOutline, 
-  locateOutline, 
-  locationOutline, 
-  searchOutline 
+import {
+  alertCircleOutline,
+  closeCircleOutline,
+  locateOutline,
+  locationOutline,
+  searchOutline,
 } from 'ionicons/icons';
 import {
   GPS_MAP_MAX_ZOOM,
   GPS_MAP_VIEW_ZOOM,
-  OSM_MAX_NATIVE_ZOOM,
   getAccuratePosition,
 } from '../../shared/geo';
+import {
+  loadGoogleGeocoding,
+  loadGoogleMaps,
+  loadGooglePlaces,
+} from '../../lib/google-maps';
 
 export type DeliveryLocation = {
   lat: number;
@@ -32,149 +36,64 @@ interface DeliveryMapPickerProps {
 }
 
 export type SearchResultItem = {
-  display_name: string;
+  id: string;
   name: string;
-  lat: number;
-  lng: number;
-  details?: string;
+  display_name: string;
+  prediction: google.maps.places.PlacePrediction;
 };
 
-// Fast and rate-limit free OSM Geocoding using Photon by Komoot with Nominatim fallback
-async function searchLocations(query: string, currentLat: number, currentLng: number): Promise<SearchResultItem[]> {
-  const trimmed = query.trim();
-  if (!trimmed || trimmed.length < 2) return [];
-
-  // 1. Primary: Photon API (Free, CORS enabled, no 429 rate limit blocks)
+async function reverseGeocodeWithGoogle(
+  geocoder: google.maps.Geocoder,
+  latitude: number,
+  longitude: number,
+): Promise<{ shortName: string; fullName: string }> {
   try {
-    const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&lat=${currentLat}&lon=${currentLng}&limit=8`;
-    const res = await fetch(photonUrl);
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data.features) && data.features.length > 0) {
-        return data.features.map((f: any) => {
-          const p = f.properties || {};
-          const coords = f.geometry?.coordinates || [currentLng, currentLat];
-          const name = p.name || p.street || trimmed;
-          const fullParts = [
-            p.name,
-            p.street,
-            p.housenumber ? `No. ${p.housenumber}` : '',
-            p.district,
-            p.city || p.county,
-            p.state,
-          ].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
+    const response = await geocoder.geocode({ location: { lat: latitude, lng: longitude } });
+    const first = response.results?.[0];
+    if (first) {
+      const fullName = first.formatted_address || '';
+      const components = first.address_components || [];
+      const findComponent = (...types: string[]) =>
+        components.find((c) => types.some((t) => c.types.includes(t)))?.long_name || '';
 
-          const fullAddress = fullParts.join(', ');
-          const details = [p.district, p.city || p.county, p.state]
-            .filter(Boolean)
-            .filter((v, i, a) => a.indexOf(v) === i)
-            .join(', ');
+      const road = findComponent('route', 'neighborhood', 'sublocality_level_2', 'sublocality_level_1', 'sublocality');
+      const city = findComponent('administrative_area_level_3', 'administrative_area_level_2', 'locality', 'administrative_area_level_1');
+      const shortParts = [road, city].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
+      const shortName =
+        shortParts.join(', ') ||
+        fullName.split(',').slice(0, 2).join(', ').trim() ||
+        `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`;
 
-          return {
-            name,
-            display_name: fullAddress || name,
-            details,
-            lat: Number(coords[1]),
-            lng: Number(coords[0]),
-          };
-        });
-      }
-    }
-  } catch (err) {
-    console.warn('Photon search error:', err);
-  }
-
-  // 2. Fallback: OpenStreetMap Nominatim
-  try {
-    const nominatimUrl = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(trimmed)}&countrycodes=id&limit=6&addressdetails=1`;
-    const res = await fetch(nominatimUrl);
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data) && data.length > 0) {
-        return data.map((item: any) => ({
-          name: item.display_name?.split(',')[0] || trimmed,
-          display_name: item.display_name || trimmed,
-          details: item.display_name,
-          lat: parseFloat(item.lat),
-          lng: parseFloat(item.lon),
-        }));
-      }
-    }
-  } catch (err) {
-    console.warn('Nominatim search fallback error:', err);
-  }
-
-  return [];
-}
-
-async function reverseGeocode(latitude: number, longitude: number): Promise<{ shortName: string; fullName: string }> {
-  // 1. Primary: Photon Reverse API
-  try {
-    const url = `https://photon.komoot.io/reverse?lat=${latitude}&lon=${longitude}`;
-    const res = await fetch(url);
-    if (res.ok) {
-      const data = await res.json();
-      const first = data.features?.[0];
-      if (first?.properties) {
-        const p = first.properties;
-        const parts = [
-          p.name,
-          p.street,
-          p.housenumber ? `No. ${p.housenumber}` : '',
-          p.district,
-          p.city || p.county,
-          p.state,
-        ].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
-
-        const fullName = parts.join(', ');
-        const shortName = [p.name || p.street, p.district || p.city].filter(Boolean).join(', ') || fullName;
-
-        if (fullName) {
-          return { shortName: shortName || fullName, fullName };
-        }
-      }
+      return {
+        shortName,
+        fullName: fullName || shortName,
+      };
     }
   } catch {
-    // ignore
-  }
-
-  // 2. Fallback: Nominatim Reverse
-  try {
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/reverse?format=json&lat=${latitude}&lon=${longitude}&zoom=18&addressdetails=1`
-    );
-    if (res.ok) {
-      const data = await res.json();
-      const displayName = data.display_name || '';
-      const road = data.address?.road || data.address?.suburb || data.address?.city_district || '';
-      const city = data.address?.city || data.address?.county || data.address?.state || '';
-      const shortName = [road, city].filter(Boolean).join(', ') || displayName.split(',').slice(0, 3).join(',');
-      return { shortName: shortName || displayName, fullName: displayName };
-    }
-  } catch {
-    // ignore
+    // Fallback ke koordinat bila geocoder gagal/kuota habis
   }
 
   const coordStr = `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`;
   return { shortName: coordStr, fullName: coordStr };
 }
 
-export function DeliveryMapPicker({ 
-  lat, 
-  lng, 
+export function DeliveryMapPicker({
+  lat,
+  lng,
   onChange,
   className = '',
   mapHeightClassName = 'h-64',
   autoLocate = false,
 }: DeliveryMapPickerProps) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
-  const mapInstanceRef = useRef<L.Map | null>(null);
-  const accuracyCircleRef = useRef<L.Circle | null>(null);
+  const mapInstanceRef = useRef<google.maps.Map | null>(null);
+  const accuracyCircleRef = useRef<google.maps.Circle | null>(null);
+  const geocoderRef = useRef<google.maps.Geocoder | null>(null);
+  const sessionTokenRef = useRef<google.maps.places.AutocompleteSessionToken | null>(null);
   /** User sudah menggeser peta sendiri → jangan timpa dengan hasil GPS otomatis. */
   const userDraggedRef = useRef(false);
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
 
-  // Stable references to prevent infinite update cycles
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
@@ -184,7 +103,10 @@ export function DeliveryMapPicker({
   lngRef.current = lng;
 
   const isUserDraggingRef = useRef(false);
+  const suppressNextIdleRef = useRef(false);
   const lastEmittedCoordsRef = useRef<{ lat: number; lng: number }>({ lat, lng });
+  const geocodeReqIdRef = useRef(0);
+  const searchReqIdRef = useRef(0);
 
   // Search state
   const [searchQuery, setSearchQuery] = useState('');
@@ -192,7 +114,9 @@ export function DeliveryMapPicker({
   const [isSearching, setIsSearching] = useState(false);
   const [showResults, setShowResults] = useState(false);
   const [noResultsFound, setNoResultsFound] = useState(false);
+  const [searchError, setSearchError] = useState('');
 
+  const [mapError, setMapError] = useState('');
   const [locating, setLocating] = useState(false);
   const [geocoding, setGeocoding] = useState(false);
   const [isMovingMap, setIsMovingMap] = useState(false);
@@ -211,11 +135,17 @@ export function DeliveryMapPicker({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Reverse geocode lat/lng to get address
+  // Reverse geocode lat/lng using Google Geocoder
   const fetchAddressFromCoords = useCallback(async (latitude: number, longitude: number) => {
+    const reqId = ++geocodeReqIdRef.current;
     setGeocoding(true);
     try {
-      const result = await reverseGeocode(latitude, longitude);
+      if (!geocoderRef.current) {
+        const { Geocoder } = await loadGoogleGeocoding();
+        geocoderRef.current = new Geocoder();
+      }
+      const result = await reverseGeocodeWithGoogle(geocoderRef.current, latitude, longitude);
+      if (reqId !== geocodeReqIdRef.current) return;
       setCurrentArea(result.shortName);
       lastEmittedCoordsRef.current = { lat: latitude, lng: longitude };
       onChangeRef.current({
@@ -225,35 +155,86 @@ export function DeliveryMapPicker({
         roadAddress: result.fullName,
       });
     } catch {
+      if (reqId !== geocodeReqIdRef.current) return;
       const coordStr = `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`;
       setCurrentArea(coordStr);
+      lastEmittedCoordsRef.current = { lat: latitude, lng: longitude };
+      onChangeRef.current({
+        lat: latitude,
+        lng: longitude,
+        areaName: coordStr,
+        roadAddress: coordStr,
+      });
     } finally {
-      setGeocoding(false);
+      if (reqId === geocodeReqIdRef.current) {
+        setGeocoding(false);
+      }
     }
   }, []);
 
-  // Execute address search
+  // Execute address search via Google Places AutocompleteSuggestion
   const executeSearch = useCallback(async (q: string) => {
     const query = q.trim();
     if (!query || query.length < 2) {
       setSearchResults([]);
       setShowResults(false);
       setNoResultsFound(false);
+      setSearchError('');
       return;
     }
 
+    const reqId = ++searchReqIdRef.current;
     setIsSearching(true);
     setNoResultsFound(false);
+    setSearchError('');
     try {
-      const results = await searchLocations(query, latRef.current, lngRef.current);
-      setSearchResults(results);
+      const { AutocompleteSessionToken, AutocompleteSuggestion } = await loadGooglePlaces();
+      if (reqId !== searchReqIdRef.current) return;
+
+      if (!sessionTokenRef.current) {
+        sessionTokenRef.current = new AutocompleteSessionToken();
+      }
+
+      const { suggestions } = await AutocompleteSuggestion.fetchAutocompleteSuggestions({
+        input: query,
+        includedRegionCodes: ['id'],
+        language: 'id',
+        region: 'ID',
+        locationBias: {
+          center: { lat: latRef.current, lng: lngRef.current },
+          radius: 50000,
+        },
+        sessionToken: sessionTokenRef.current,
+      });
+
+      if (reqId !== searchReqIdRef.current) return;
+
+      const items: SearchResultItem[] = [];
+      for (const s of suggestions ?? []) {
+        const pred = s.placePrediction;
+        if (!pred) continue;
+        const main = pred.mainText?.text || pred.text?.text || query;
+        const secondary = pred.secondaryText?.text || '';
+        items.push({
+          id: pred.placeId || `${main}-${items.length}`,
+          name: main,
+          display_name: secondary ? `${main}, ${secondary}` : (pred.text?.text || main),
+          prediction: pred,
+        });
+      }
+
+      setSearchResults(items);
       setShowResults(true);
-      setNoResultsFound(results.length === 0);
-    } catch {
+      setNoResultsFound(items.length === 0);
+    } catch (err) {
+      if (reqId !== searchReqIdRef.current) return;
       setSearchResults([]);
       setShowResults(false);
+      setSearchError(err instanceof Error ? err.message : 'Pencarian alamat Google Places gagal.');
     } finally {
-      setIsSearching(false);
+      if (reqId === searchReqIdRef.current) {
+        setIsSearching(false);
+      }
     }
   }, []);
 
@@ -264,6 +245,7 @@ export function DeliveryMapPicker({
       setShowResults(false);
       setNoResultsFound(false);
       setIsSearching(false);
+      setSearchError('');
       return;
     }
 
@@ -274,101 +256,143 @@ export function DeliveryMapPicker({
     return () => clearTimeout(timer);
   }, [searchQuery, executeSearch]);
 
-  // Initialize map with move/drag listeners ONCE on mount
+  // Initialize Google Map ONCE on mount
   useEffect(() => {
-    if (!mapContainerRef.current) return;
-    if (mapInstanceRef.current) return;
+    let cancelled = false;
+    const listeners: google.maps.MapsEventListener[] = [];
 
     const initialLat = latRef.current;
     const initialLng = lngRef.current;
 
-    const map = L.map(mapContainerRef.current, {
-      center: [initialLat, initialLng],
-      zoom: GPS_MAP_VIEW_ZOOM,
-      maxZoom: GPS_MAP_MAX_ZOOM,
-      zoomControl: false,
-      attributionControl: false,
-    });
+    loadGoogleMaps()
+      .then(({ Map }) => {
+        if (cancelled || !mapContainerRef.current || mapInstanceRef.current) return;
 
-    // Tile OSM hanya s.d. z19; z20–21 memperbesar tile z19 agar pin bisa ditaruh lebih presisi.
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: GPS_MAP_MAX_ZOOM,
-      maxNativeZoom: OSM_MAX_NATIVE_ZOOM,
-    }).addTo(map);
+        const map = new Map(mapContainerRef.current, {
+          center: { lat: initialLat, lng: initialLng },
+          zoom: GPS_MAP_VIEW_ZOOM,
+          maxZoom: GPS_MAP_MAX_ZOOM,
+          disableDefaultUI: true,
+          gestureHandling: 'greedy',
+        });
 
-    map.on('dragstart', () => {
-      userDraggedRef.current = true;
-    });
+        listeners.push(
+          map.addListener('dragstart', () => {
+            userDraggedRef.current = true;
+            isUserDraggingRef.current = true;
+            setIsMovingMap(true);
+          }),
+        );
 
-    map.on('movestart', () => {
-      isUserDraggingRef.current = true;
-      setIsMovingMap(true);
-    });
+        listeners.push(
+          map.addListener('center_changed', () => {
+            if (isUserDraggingRef.current) {
+              setIsMovingMap(true);
+            }
+          }),
+        );
 
-    map.on('moveend', () => {
-      setIsMovingMap(false);
-      const center = map.getCenter();
-      lastEmittedCoordsRef.current = { lat: center.lat, lng: center.lng };
-      void fetchAddressFromCoords(center.lat, center.lng);
-      setTimeout(() => {
-        isUserDraggingRef.current = false;
-      }, 50);
-    });
+        listeners.push(
+          map.addListener('idle', () => {
+            setIsMovingMap(false);
+            if (suppressNextIdleRef.current) {
+              suppressNextIdleRef.current = false;
+              isUserDraggingRef.current = false;
+              return;
+            }
+            const center = map.getCenter();
+            if (center) {
+              const cLat = center.lat();
+              const cLng = center.lng();
+              lastEmittedCoordsRef.current = { lat: cLat, lng: cLng };
+              void fetchAddressFromCoords(cLat, cLng);
+            }
+            setTimeout(() => {
+              isUserDraggingRef.current = false;
+            }, 50);
+          }),
+        );
 
-    mapInstanceRef.current = map;
-
-    // Invalidate size after render to avoid tile cutoff
-    setTimeout(() => {
-      map.invalidateSize();
-    }, 200);
-
-    // Initial address fetch only once on mount
-    void fetchAddressFromCoords(initialLat, initialLng);
+        mapInstanceRef.current = map;
+        setMapError('');
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setMapError(err instanceof Error ? err.message : 'Gagal memuat Google Maps.');
+      });
 
     return () => {
-      map.remove();
-      mapInstanceRef.current = null;
+      cancelled = true;
+      listeners.forEach((l) => l.remove());
+      accuracyCircleRef.current?.setMap(null);
       accuracyCircleRef.current = null;
+      mapInstanceRef.current = null;
     };
   }, [fetchAddressFromCoords]);
 
-  // Update map center ONLY when prop coordinates change externally (e.g. search / GPS)
+  // Update map center ONLY when prop coordinates change externally
   useEffect(() => {
-    if (!mapInstanceRef.current) return;
+    const map = mapInstanceRef.current;
+    if (!map) return;
     if (isUserDraggingRef.current) return;
 
-    // Do nothing if the prop coordinates match what was just emitted by the map
-    // Toleransi ~0,1 m (sebelumnya ~11 m) agar perubahan kecil tetap diikuti peta.
     const EPS = 0.000001;
     const last = lastEmittedCoordsRef.current;
     if (Math.abs(last.lat - lat) < EPS && Math.abs(last.lng - lng) < EPS) {
       return;
     }
 
-    const center = mapInstanceRef.current.getCenter();
-    if (Math.abs(center.lat - lat) > EPS || Math.abs(center.lng - lng) > EPS) {
+    const center = map.getCenter();
+    if (!center || Math.abs(center.lat() - lat) > EPS || Math.abs(center.lng() - lng) > EPS) {
       lastEmittedCoordsRef.current = { lat, lng };
-      mapInstanceRef.current.setView([lat, lng], mapInstanceRef.current.getZoom(), { animate: false });
+      suppressNextIdleRef.current = true;
+      map.setCenter({ lat, lng });
     }
   }, [lat, lng]);
 
-  const handleSelectSearchResult = (item: SearchResultItem) => {
-    lastEmittedCoordsRef.current = { lat: item.lat, lng: item.lng };
-
-    if (mapInstanceRef.current) {
-      mapInstanceRef.current.setView([item.lat, item.lng], GPS_MAP_VIEW_ZOOM, { animate: true });
-    }
-
-    setCurrentArea(item.name);
+  const handleSelectSearchResult = async (item: SearchResultItem) => {
     setShowResults(false);
-    setSearchQuery(item.name);
+    setIsSearching(true);
+    setSearchError('');
+    try {
+      const place = item.prediction.toPlace();
+      await place.fetchFields({ fields: ['location', 'displayName', 'formattedAddress'] });
+      // Selesaikan sesi autocomplete sesuai praktik billing Google Places
+      sessionTokenRef.current = null;
 
-    onChangeRef.current({
-      lat: item.lat,
-      lng: item.lng,
-      areaName: item.name,
-      roadAddress: item.display_name,
-    });
+      const loc = place.location;
+      if (!loc) {
+        setSearchError('Koordinat lokasi tidak ditemukan untuk alamat yang dipilih.');
+        return;
+      }
+
+      const nextLat = loc.lat();
+      const nextLng = loc.lng();
+      const areaName = place.displayName || item.name;
+      const roadAddress = place.formattedAddress || item.display_name;
+
+      lastEmittedCoordsRef.current = { lat: nextLat, lng: nextLng };
+      suppressNextIdleRef.current = true;
+
+      if (mapInstanceRef.current) {
+        mapInstanceRef.current.panTo({ lat: nextLat, lng: nextLng });
+        mapInstanceRef.current.setZoom(GPS_MAP_VIEW_ZOOM);
+      }
+
+      setCurrentArea(areaName);
+      setSearchQuery(areaName);
+
+      onChangeRef.current({
+        lat: nextLat,
+        lng: nextLng,
+        areaName,
+        roadAddress,
+      });
+    } catch (err) {
+      setSearchError(err instanceof Error ? err.message : 'Gagal mengambil detail lokasi dari Google Places.');
+    } finally {
+      setIsSearching(false);
+    }
   };
 
   /**
@@ -382,38 +406,44 @@ export function DeliveryMapPicker({
     setLocating(false);
 
     const map = mapInstanceRef.current;
-    if (!map) return; // komponen sudah ditutup
+    if (!map) return;
     if (!pos) {
       setGpsError('Lokasi GPS tidak didapat. Aktifkan GPS & izin lokasi, atau geser pin manual.');
       return;
     }
-    // GPS otomatis jangan menimpa titik yang sudah digeser user sendiri.
     if (auto && userDraggedRef.current) return;
 
     setGpsAccuracy(pos.accuracy);
     if (!accuracyCircleRef.current) {
-      accuracyCircleRef.current = L.circle([pos.lat, pos.lng], {
+      accuracyCircleRef.current = new google.maps.Circle({
+        map,
+        center: { lat: pos.lat, lng: pos.lng },
         radius: pos.accuracy,
-        color: '#2563eb',
-        weight: 1,
+        strokeColor: '#2563eb',
+        strokeWeight: 1,
         fillColor: '#3b82f6',
         fillOpacity: 0.12,
-        interactive: false,
-      }).addTo(map);
+        clickable: false,
+      });
     } else {
-      accuracyCircleRef.current.setLatLng([pos.lat, pos.lng]).setRadius(pos.accuracy);
+      accuracyCircleRef.current.setCenter({ lat: pos.lat, lng: pos.lng });
+      accuracyCircleRef.current.setRadius(pos.accuracy);
     }
 
-    // Alamat diambil oleh listener 'moveend' setelah peta berpindah.
     lastEmittedCoordsRef.current = { lat: pos.lat, lng: pos.lng };
-    map.setView([pos.lat, pos.lng], GPS_MAP_VIEW_ZOOM, { animate: !auto });
+    suppressNextIdleRef.current = false;
+    if (auto) {
+      map.setCenter({ lat: pos.lat, lng: pos.lng });
+    } else {
+      map.panTo({ lat: pos.lat, lng: pos.lng });
+    }
+    map.setZoom(GPS_MAP_VIEW_ZOOM);
   }, []);
 
   const handleLocateMe = () => {
     void locateMe(false);
   };
 
-  // Titik awal dari GPS customer bila belum ada alamat tersimpan.
   useEffect(() => {
     if (autoLocate) void locateMe(true);
     // Hanya sekali saat peta dibuka.
@@ -422,7 +452,7 @@ export function DeliveryMapPicker({
 
   return (
     <div className={`space-y-3 ${className}`}>
-      {/* 1. ADDRESS SEARCH BAR & AUTOCOMPLETE */}
+      {/* 1. ADDRESS SEARCH BAR & AUTOCOMPLETE (Google Places API) */}
       <div ref={searchContainerRef} className="relative z-30">
         <div className="relative">
           <IonIcon
@@ -457,6 +487,8 @@ export function DeliveryMapPicker({
                   setSearchResults([]);
                   setShowResults(false);
                   setNoResultsFound(false);
+                  setSearchError('');
+                  sessionTokenRef.current = null;
                 }}
                 className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
               >
@@ -479,11 +511,11 @@ export function DeliveryMapPicker({
         {showResults && (
           <div className="absolute top-full left-0 right-0 mt-1.5 max-h-60 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl z-50 divide-y divide-slate-100 animate-in fade-in slide-in-from-top-1 duration-150">
             {searchResults.length > 0 ? (
-              searchResults.map((item, idx) => (
+              searchResults.map((item) => (
                 <button
-                  key={idx}
+                  key={item.id}
                   type="button"
-                  onClick={() => handleSelectSearchResult(item)}
+                  onClick={() => void handleSelectSearchResult(item)}
                   className="w-full text-left p-3 hover:bg-orange-50/60 transition-colors flex items-start gap-2.5 cursor-pointer"
                 >
                   <div className="flex size-7 items-center justify-center rounded-lg bg-orange-100 text-[#ea580c] shrink-0 mt-0.5">
@@ -509,17 +541,28 @@ export function DeliveryMapPicker({
             ) : null}
           </div>
         )}
+        {searchError && (
+          <p className="mt-1 text-[11px] font-semibold text-[#d91424]">{searchError}</p>
+        )}
       </div>
 
       {/* 2. MAP INTERACTIVE CANVAS WITH FIXED CENTER PIN */}
       <div className={`relative ${mapHeightClassName} w-full overflow-hidden rounded-2xl border-2 border-slate-200/90 shadow-inner bg-slate-100 select-none`}>
-        {/* Map Container */}
         <div ref={mapContainerRef} className="h-full w-full z-10 cursor-grab active:cursor-grabbing" />
+
+        {mapError && (
+          <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-900/80 p-4 text-center text-white">
+            <div className="max-w-xs space-y-1.5">
+              <IonIcon icon={alertCircleOutline} className="text-2xl text-amber-400" />
+              <p className="text-xs font-bold">Google Maps Gagal Dimuat</p>
+              <p className="text-[11px] text-slate-200">{mapError}</p>
+            </div>
+          </div>
+        )}
 
         {/* FIXED CENTER PIN OVERLAY (User moves map underneath) */}
         <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
           <div className="relative flex flex-col items-center">
-            {/* Tooltip hint when dragging */}
             <div
               className={`absolute -top-7 whitespace-nowrap rounded-full bg-slate-900/85 px-2.5 py-0.5 text-[10px] font-semibold text-white shadow-md backdrop-blur-xs transition-opacity duration-150 ${
                 isMovingMap ? 'opacity-100' : 'opacity-0'
@@ -528,7 +571,6 @@ export function DeliveryMapPicker({
               Lepaskan untuk pilih lokasi
             </div>
 
-            {/* Custom Icon Pin with Floating Animation */}
             <div
               className={`flex size-10 items-center justify-center rounded-2xl bg-gradient-to-tr from-[#ea580c] to-[#f97316] text-white shadow-xl shadow-orange-500/50 border-2 border-white ring-2 ring-[#ea580c]/30 transition-all duration-200 ease-out ${
                 isMovingMap ? '-translate-y-3 scale-110' : 'translate-y-0 scale-100'
@@ -537,7 +579,6 @@ export function DeliveryMapPicker({
               <IonIcon icon={locationOutline} className="text-xl" />
             </div>
 
-            {/* Ground Pinpoint Pointer & Shadow */}
             <div className="flex flex-col items-center -mt-1">
               <div
                 className={`size-2 rotate-45 bg-[#ea580c] transition-transform duration-200 ${

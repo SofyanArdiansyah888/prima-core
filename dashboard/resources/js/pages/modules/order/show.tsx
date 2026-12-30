@@ -725,7 +725,7 @@ export default function OrderShow({
                                     {cashPayment.status === 'VERIFIED' ? (
                                         <>Tunai {rupiah(cashPayment.amount)} diterima sales {cashPayment.recorded_by ?? '—'}, diverifikasi {cashPayment.verified_by ?? '—'}.</>
                                     ) : (
-                                        <>Catatan tunai dari {cashPayment.recorded_by ?? 'sales'} ditolak: {cashPayment.rejection_reason}</>
+                                        <>Catatan tunai dari {cashPayment.recorded_by ?? 'sales'} ditolak: {cashPayment.rejection_reason}. Sales dapat mencatat ulang pembayaran tunai atau pelanggan dapat membayar secara online.</>
                                     )}
                                 </div>
                             )}

@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { IonIcon } from '@ionic/react';
 import { chevronForwardOutline } from 'ionicons/icons';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { api } from '../../data/api';
 import type { CatalogCategory } from '../../domain/types';
 import { ErrorText, NavBar, Screen } from '../../shared/ui';
@@ -9,31 +9,66 @@ import { CategoryGlyph } from './HomePage';
 
 export default function CategoriesPage() {
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const [categories, setCategories] = useState<CatalogCategory[]>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    let active = true;
-    api.categories()
-      .then((response) => {
-        if (active) setCategories(response.data);
-      })
-      .catch((reason: unknown) => {
-        if (active) setError(reason instanceof Error ? reason.message : 'Kategori gagal dimuat.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const hasLoadedRef = useRef(false);
+
+  const loadCategories = useCallback(async (silent = false) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
+    if (!silent) setLoading(true);
+    setError('');
+    try {
+      const response = await api.categories(controller.signal);
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
+      setCategories(response.data ?? []);
+      hasLoadedRef.current = true;
+    } catch (reason: unknown) {
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
+      setError(reason instanceof Error ? reason.message : 'Kategori gagal dimuat.');
+    } finally {
+      if (reqId === reqIdRef.current && !controller.signal.aborted) {
+        setLoading(false);
+      }
+    }
   }, []);
+
+  useEffect(() => {
+    if (pathname !== '/tabs/categories') {
+      abortRef.current?.abort();
+      return;
+    }
+
+    void loadCategories(hasLoadedRef.current);
+
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [pathname, loadCategories]);
 
   return (
     <Screen header={<NavBar title="Semua Kategori" backHref="/tabs/home" />}>
       <div className="space-y-2 bg-slate-50 p-4">
-        <ErrorText>{error}</ErrorText>
+        {error && (
+          <div className="space-y-2">
+            <ErrorText>{error}</ErrorText>
+            <button
+              type="button"
+              onClick={() => void loadCategories(false)}
+              className="rounded-xl bg-[#0c1d37] px-3.5 py-2 text-xs font-bold text-white cursor-pointer"
+            >
+              Coba Lagi
+            </button>
+          </div>
+        )}
         {loading ? <p className="text-xs text-slate-500">Memuat kategori…</p> : null}
         {!loading && categories.length === 0 && !error ? (
           <p className="text-xs text-slate-500">Belum ada kategori.</p>

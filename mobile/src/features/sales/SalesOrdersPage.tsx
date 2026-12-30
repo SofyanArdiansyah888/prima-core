@@ -1,19 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
-import { IonIcon, useIonViewWillEnter } from '@ionic/react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { IonIcon, type RefresherEventDetail } from '@ionic/react';
 import {
+  alertCircleOutline,
   navigateOutline,
   arrowForwardOutline,
-  briefcaseOutline,
-  calendarOutline,
-  checkmarkCircleOutline,
   cubeOutline,
   locationOutline,
   logOutOutline,
   refreshOutline,
   searchOutline,
-  timeOutline,
 } from 'ionicons/icons';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { getStaffUser, staffApi } from '../../data/staffApi';
 import type { SalesOrderSummary, StaffUser } from '../../domain/types';
 import { Card, Screen } from '../../shared/ui';
@@ -21,51 +18,78 @@ import PkmLogo from '../../shared/ui/PkmLogo';
 
 export default function SalesOrdersPage() {
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const [user, setUser] = useState<StaffUser | null>(() => getStaffUser());
   const [tab, setTab] = useState<'pending' | 'history'>('pending');
   const [orders, setOrders] = useState<SalesOrderSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState('');
   const [search, setSearch] = useState('');
 
-  const fetchOrders = async (silent = false) => {
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const hasLoadedTabRef = useRef<'pending' | 'history' | null>(null);
+
+  const fetchOrders = useCallback(async (targetTab: 'pending' | 'history', silent = false) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
     if (!silent) setLoading(true);
     else setRefreshing(true);
+    setError('');
 
     try {
-      const response = await staffApi.getSalesOrders(tab);
-      setOrders(response.data);
-    } catch {
-      // handled
+      const response = await staffApi.getSalesOrders(targetTab, controller.signal);
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
+      setOrders(response.data ?? []);
+      hasLoadedTabRef.current = targetTab;
+    } catch (reason) {
+      if (reqId !== reqIdRef.current || controller.signal.aborted) return;
+      setError(reason instanceof Error ? reason.message : 'Gagal memuat daftar pesanan.');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (reqId === reqIdRef.current && !controller.signal.aborted) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  };
+  }, []);
 
-  // IonRouterOutlet menyimpan halaman yang pernah dibuka, jadi useEffect mount tidak jalan
-  // lagi setelah logout → login ulang. Cek sesi & muat data setiap kali halaman dimasuki.
-  useIonViewWillEnter(() => {
+  // Muat ulang deterministik setiap kali rute /sales/orders aktif (mount pertama, kembali dari detail,
+  // logout -> login ulang) atau saat tab diganti.
+  useEffect(() => {
+    if (pathname !== '/sales/orders') {
+      abortRef.current?.abort();
+      return;
+    }
+
     const current = getStaffUser();
     if (!current || current.role !== 'sales') {
       navigate('/login', { replace: true });
       return;
     }
     setUser(current);
-    void fetchOrders();
-  }, [tab]);
 
-  // Ganti tab: muat ulang (render pertama sudah ditangani useIonViewWillEnter).
-  const tabInitialized = useRef(false);
-  useEffect(() => {
-    if (!tabInitialized.current) {
-      tabInitialized.current = true;
-      return;
+    const silent = hasLoadedTabRef.current === tab;
+    void fetchOrders(tab, silent);
+
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [pathname, tab, fetchOrders, navigate]);
+
+  const handlePullRefresh = async (event: CustomEvent<RefresherEventDetail>) => {
+    try {
+      await fetchOrders(tab, true);
+    } finally {
+      event.detail.complete();
     }
-    void fetchOrders();
-  }, [tab]);
+  };
 
   const handleLogout = () => {
+    hasLoadedTabRef.current = null;
     staffApi.logoutStaff();
     navigate('/login', { replace: true });
   };
@@ -82,7 +106,7 @@ export default function SalesOrdersPage() {
   });
 
   return (
-    <Screen>
+    <Screen onRefresh={handlePullRefresh}>
       {/* Top Header Bar */}
       <div className="sticky top-0 z-40 border-b border-slate-200 bg-[#0c1d37] px-4 py-3 text-white shadow-md">
         <div className="flex items-center justify-between">
@@ -159,13 +183,29 @@ export default function SalesOrdersPage() {
           <span>{filteredOrders.length} pesanan ditemukan</span>
           <button
             type="button"
-            onClick={() => void fetchOrders(true)}
+            onClick={() => void fetchOrders(tab, hasLoadedTabRef.current === tab)}
             className="flex items-center gap-1 font-semibold text-[#0c1d37] hover:underline"
           >
-            <IonIcon icon={refreshOutline} className={`text-sm ${refreshing ? 'animate-spin' : ''}`} />
+            <IonIcon icon={refreshOutline} className={`text-sm ${refreshing || loading ? 'animate-spin' : ''}`} />
             <span>Segarkan</span>
           </button>
         </div>
+
+        {error && (
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-[#d91424]">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <IonIcon icon={alertCircleOutline} className="text-base shrink-0" />
+              <span className="font-semibold">{error}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void fetchOrders(tab, false)}
+              className="shrink-0 rounded-lg bg-[#d91424] px-2.5 py-1 text-[11px] font-bold text-white"
+            >
+              Coba Lagi
+            </button>
+          </div>
+        )}
 
         {/* Order Cards List */}
         {loading ? (
@@ -184,41 +224,70 @@ export default function SalesOrdersPage() {
             </p>
           </div>
         ) : (
-          filteredOrders.map((order) => (
-            <Card
-              key={order.uuid}
-              className="p-4 border-slate-200 bg-white shadow-xs hover:border-[#0c1d37]/40 transition-all cursor-pointer"
-              onClick={() => navigate(`/sales/orders/${order.uuid}`)}
-            >
-              <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-2.5 mb-2.5">
-                <div>
-                  <span className="font-mono text-xs font-black text-[#0c1d37]">
-                    {order.code}
-                  </span>
-                  <h3 className="text-xs font-extrabold text-slate-900 mt-0.5 line-clamp-1">
-                    {order.customer_name}
-                  </h3>
-                  <p className="text-[11px] text-slate-500 line-clamp-1">
-                    Proyek: {order.project_title}
-                  </p>
-                </div>
+          filteredOrders.map((order) => {
+            const isPaid = order.payment_status === 'PAID' || order.payment_status === 'APPROVED_CREDIT';
+            const cashStatus = order.cash_payment?.status ?? null;
+            const showCashBadge = order.status !== 'PENDING_APPROVAL' && order.status !== 'CANCELLED';
 
-                <span
-                  className={`rounded-lg px-2 py-0.5 text-[10px] font-black tracking-wide ${
-                    order.status === 'PENDING_APPROVAL'
-                      ? 'bg-amber-100 text-amber-800 border border-amber-300'
-                      : order.status === 'CANCELLED'
-                      ? 'bg-red-100 text-red-700'
-                      : 'bg-emerald-100 text-emerald-800'
-                  }`}
-                >
-                  {order.status === 'PENDING_APPROVAL'
-                    ? 'Perlu Survei'
-                    : order.status === 'CANCELLED'
-                    ? 'Ditolak'
-                    : 'Disetujui'}
-                </span>
-              </div>
+            return (
+              <Card
+                key={order.uuid}
+                className="p-4 border-slate-200 bg-white shadow-xs hover:border-[#0c1d37]/40 transition-all cursor-pointer"
+                onClick={() => navigate(`/sales/orders/${order.uuid}`)}
+              >
+                <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-2.5 mb-2.5">
+                  <div>
+                    <span className="font-mono text-xs font-black text-[#0c1d37]">
+                      {order.code}
+                    </span>
+                    <h3 className="text-xs font-extrabold text-slate-900 mt-0.5 line-clamp-1">
+                      {order.customer_name}
+                    </h3>
+                    <p className="text-[11px] text-slate-500 line-clamp-1">
+                      Proyek: {order.project_title}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col items-end gap-1 shrink-0">
+                    <span
+                      className={`rounded-lg px-2 py-0.5 text-[10px] font-black tracking-wide ${
+                        order.status === 'PENDING_APPROVAL'
+                          ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                          : order.status === 'CANCELLED'
+                          ? 'bg-red-100 text-red-700'
+                          : 'bg-emerald-100 text-emerald-800'
+                      }`}
+                    >
+                      {order.status === 'PENDING_APPROVAL'
+                        ? 'Perlu Survei'
+                        : order.status === 'CANCELLED'
+                        ? 'Ditolak'
+                        : 'Disetujui'}
+                    </span>
+
+                    {showCashBadge && (
+                      <span
+                        className={`rounded-lg px-2 py-0.5 text-[10px] font-black ${
+                          isPaid
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : cashStatus === 'REJECTED'
+                              ? 'bg-red-100 text-[#d91424] border border-red-200'
+                              : cashStatus === 'PENDING_VERIFICATION'
+                                ? 'bg-purple-100 text-purple-800'
+                                : 'bg-amber-50 text-amber-800 border border-amber-200'
+                        }`}
+                      >
+                        {isPaid
+                          ? 'Lunas'
+                          : cashStatus === 'REJECTED'
+                            ? 'Tunai Ditolak · Catat Ulang'
+                            : cashStatus === 'PENDING_VERIFICATION'
+                              ? 'Tunai · Verifikasi'
+                              : 'Belum Lunas'}
+                      </span>
+                    )}
+                  </div>
+                </div>
 
               {/* Location & Details */}
               <div className="space-y-1.5 text-xs text-slate-600">
@@ -266,8 +335,9 @@ export default function SalesOrdersPage() {
                   <IonIcon icon={arrowForwardOutline} className="text-xs" />
                 </span>
               </div>
-            </Card>
-          ))
+              </Card>
+            );
+          })
         )}
       </div>
     </Screen>

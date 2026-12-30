@@ -4,10 +4,17 @@ const rawApiUrl = (import.meta.env.VITE_API_URL as string | undefined) || 'https
 const API_URL = rawApiUrl.replace(/\/+$/, '');
 const TOKEN_KEY = 'pkm_customer_token';
 
+const DEFAULT_TIMEOUT_MS = 15_000;
+
 export class ApiError extends Error {
-  constructor(message: string) {
+  status?: number;
+  isNetworkError?: boolean;
+
+  constructor(message: string, status?: number, isNetworkError = false) {
     super(message);
     this.name = 'ApiError';
+    this.status = status;
+    this.isNetworkError = isNetworkError;
   }
 }
 
@@ -29,7 +36,7 @@ export function setToken(token: string | null) {
   }
 }
 
-async function request<T>(path: string, options: RequestInit = {}, auth = true): Promise<T> {
+async function request<T>(path: string, options: RequestInit = {}, auth = true, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set('Accept', 'application/json');
 
@@ -44,10 +51,43 @@ async function request<T>(path: string, options: RequestInit = {}, auth = true):
     }
   }
 
-  const response = await fetch(`${API_URL}/api/customer/v1${path}`, {
-    ...options,
-    headers,
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const externalSignal = options.signal;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_URL}/api/customer/v1${path}`, {
+      ...options,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (externalSignal?.aborted && !timedOut) {
+      throw err;
+    }
+    if (timedOut) {
+      throw new ApiError('Koneksi ke server habis waktu. Periksa jaringan Anda lalu coba lagi.', undefined, true);
+    }
+    throw new ApiError('Tidak dapat terhubung ke server. Periksa koneksi internet Anda.', undefined, true);
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
 
   const body = await response.json().catch(() => ({}));
 
@@ -58,7 +98,7 @@ async function request<T>(path: string, options: RequestInit = {}, auth = true):
   if (!response.ok) {
     const errors = body.errors as Record<string, string[]> | undefined;
     const first = errors ? Object.values(errors).flat()[0] : undefined;
-    throw new ApiError(first || body.message || 'Permintaan gagal.');
+    throw new ApiError(first || body.message || 'Permintaan gagal.', response.status);
   }
 
   return body as T;
@@ -98,8 +138,8 @@ export const api = {
   logout() {
     return request<{ message: string }>('/logout', { method: 'POST' });
   },
-  me() {
-    return request<{ data: Customer }>('/me');
+  me(signal?: AbortSignal) {
+    return request<{ data: Customer }>('/me', { signal });
   },
   updateMe(payload: { name: string; phone: string; email?: string | null }) {
     return request<{ data: Customer }>('/me', {
@@ -107,18 +147,18 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
-  categories() {
-    return request<{ data: CatalogCategory[] }>('/categories');
+  categories(signal?: AbortSignal) {
+    return request<{ data: CatalogCategory[] }>('/categories', { signal });
   },
-  banners() {
-    return request<{ data: HomeBanner[] }>('/banners');
+  banners(signal?: AbortSignal) {
+    return request<{ data: HomeBanner[] }>('/banners', { signal });
   },
-  products(category?: string) {
+  products(category?: string, signal?: AbortSignal) {
     const query = category ? `?category=${encodeURIComponent(category)}` : '';
-    return request<{ data: Product[] }>(`/products${query}`);
+    return request<{ data: Product[] }>(`/products${query}`, { signal });
   },
-  product(uuid: string) {
-    return request<{ data: Product }>(`/products/${uuid}`);
+  product(uuid: string, signal?: AbortSignal) {
+    return request<{ data: Product }>(`/products/${uuid}`, { signal });
   },
   quote(payload: {
     delivery_lat: number;
@@ -131,11 +171,11 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
-  orders(page = 1) {
-    return request<{ data: CustomerOrder[]; meta: { current_page: number; last_page: number } }>(`/orders?page=${page}`);
+  orders(page = 1, signal?: AbortSignal) {
+    return request<{ data: CustomerOrder[]; meta: { current_page: number; last_page: number } }>(`/orders?page=${page}`, { signal });
   },
-  order(uuid: string) {
-    return request<{ data: CustomerOrder }>(`/orders/${uuid}`);
+  order(uuid: string, signal?: AbortSignal) {
+    return request<{ data: CustomerOrder }>(`/orders/${uuid}`, { signal });
   },
   createOrder(payload: {
     project_title: string;

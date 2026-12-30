@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { IonIcon } from '@ionic/react';
 import { cameraOutline, cashOutline, checkmarkCircleOutline, timeOutline, warningOutline } from 'ionicons/icons';
 import { staffApi } from '../../data/staffApi';
@@ -56,7 +56,27 @@ export function CashPaymentCard({ order, onUpdated }: { order: SalesOrderSummary
   const cash = order.cash_payment ?? null;
   const isPaid = order.payment_status === 'PAID' || order.payment_status === 'APPROVED_CREDIT';
   const cashPending = cash?.status === 'PENDING_VERIFICATION';
+  const cashRejected = cash?.status === 'REJECTED';
   const canRecord = !isPaid && !cashPending && order.payment_status !== 'REFUNDED';
+
+  // Bersihkan banner sukses lama jika pembayaran tunai ditolak atau pesanan berganti.
+  useEffect(() => {
+    if (cashRejected) {
+      setMessage('');
+    }
+  }, [order.uuid, cashRejected, cash?.rejection_reason]);
+
+  useEffect(() => {
+    setMessage('');
+    setError('');
+    setOpen(false);
+    setPhoto(null);
+    setNotes('');
+    setPreview((old) => {
+      if (old) URL.revokeObjectURL(old);
+      return null;
+    });
+  }, [order.uuid]);
 
   const pickPhoto = async (file: File | undefined) => {
     if (!file) return;
@@ -85,7 +105,10 @@ export function CashPaymentCard({ order, onUpdated }: { order: SalesOrderSummary
       setMessage(res.message);
       setOpen(false);
       setPhoto(null);
-      setPreview(null);
+      setPreview((old) => {
+        if (old) URL.revokeObjectURL(old);
+        return null;
+      });
       setNotes('');
       onUpdated(res.data);
     } catch (e) {
@@ -104,10 +127,20 @@ export function CashPaymentCard({ order, onUpdated }: { order: SalesOrderSummary
         </div>
         <span
           className={`rounded-lg px-2 py-0.5 text-[10px] font-black ${
-            isPaid ? 'bg-emerald-100 text-emerald-800' : cashPending ? 'bg-purple-100 text-purple-800' : 'bg-amber-100 text-amber-800'
+            isPaid
+              ? 'bg-emerald-100 text-emerald-800'
+              : cashPending
+                ? 'bg-purple-100 text-purple-800'
+                : cashRejected
+                  ? 'bg-red-100 text-red-700'
+                  : 'bg-amber-100 text-amber-800'
           }`}
         >
-          {cashPending ? 'Tunai · Verifikasi' : PAYMENT_LABEL[order.payment_status ?? ''] ?? order.payment_status}
+          {cashPending
+            ? 'Tunai · Verifikasi'
+            : cashRejected && !isPaid
+              ? 'Tunai Ditolak'
+              : PAYMENT_LABEL[order.payment_status ?? ''] ?? order.payment_status}
         </span>
       </div>
 
@@ -116,24 +149,37 @@ export function CashPaymentCard({ order, onUpdated }: { order: SalesOrderSummary
         <span className="font-mono font-black text-[#0c1d37]">{formatRupiah(order.total_price)}</span>
       </div>
 
-      {message && (
+      {message && !cashRejected && (
         <p className="flex items-center gap-1.5 rounded-lg bg-emerald-50 p-2 text-[11px] font-semibold text-emerald-800">
           <IonIcon icon={checkmarkCircleOutline} /> {message}
         </p>
       )}
 
       {cash && (
-        <div className="rounded-lg bg-slate-50 p-2.5 text-[11px] text-slate-600 space-y-0.5">
-          <p className="flex items-center gap-1 font-bold text-slate-800">
-            <IonIcon icon={cash.status === 'REJECTED' ? warningOutline : cash.status === 'VERIFIED' ? checkmarkCircleOutline : timeOutline} />
+        <div
+          className={`rounded-lg p-2.5 text-[11px] space-y-0.5 border ${
+            cashRejected
+              ? 'border-red-200 bg-red-50 text-red-800'
+              : 'border-transparent bg-slate-50 text-slate-600'
+          }`}
+        >
+          <p className={`flex items-center gap-1 font-bold ${cashRejected ? 'text-[#d91424]' : 'text-slate-800'}`}>
+            <IonIcon icon={cashRejected ? warningOutline : cash.status === 'VERIFIED' ? checkmarkCircleOutline : timeOutline} />
             {cash.status === 'VERIFIED'
               ? `Tunai ${formatRupiah(cash.amount)} terverifikasi oleh ${cash.verified_by ?? '-'}`
-              : cash.status === 'REJECTED'
-                ? 'Catatan tunai ditolak'
+              : cashRejected
+                ? 'Catatan pembayaran tunai ditolak'
                 : `Tunai ${formatRupiah(cash.amount)} menunggu verifikasi admin / keuangan`}
           </p>
-          {cash.status === 'REJECTED' && cash.rejection_reason && <p>Alasan: {cash.rejection_reason}</p>}
-          {cash.recorded_at && <p>Dicatat {new Date(cash.recorded_at).toLocaleString('id-ID')} oleh {cash.recorded_by ?? '-'}</p>}
+          {cashRejected && cash.rejection_reason && (
+            <p className="font-medium">Alasan: {cash.rejection_reason}</p>
+          )}
+          {cashRejected && !isPaid && (
+            <p className="text-[10px] text-red-700/90">
+              Anda dapat mencatat ulang pembayaran tunai dengan bukti foto yang jelas, atau customer dapat membayar online.
+            </p>
+          )}
+          {cash.recorded_at && <p className={cashRejected ? 'text-red-700/80' : undefined}>Dicatat {new Date(cash.recorded_at).toLocaleString('id-ID')} oleh {cash.recorded_by ?? '-'}</p>}
         </div>
       )}
 
@@ -141,9 +187,13 @@ export function CashPaymentCard({ order, onUpdated }: { order: SalesOrderSummary
         <button
           type="button"
           onClick={() => setOpen(true)}
-          className="w-full rounded-xl border border-[#0c1d37] bg-white py-2.5 text-xs font-black text-[#0c1d37] active:scale-[0.98]"
+          className={`w-full rounded-xl py-2.5 text-xs font-black active:scale-[0.98] ${
+            cashRejected
+              ? 'bg-[#d91424] text-white shadow-xs'
+              : 'border border-[#0c1d37] bg-white text-[#0c1d37]'
+          }`}
         >
-          Catat Pembayaran Tunai
+          {cashRejected ? 'Catat Ulang Pembayaran Tunai' : 'Catat Pembayaran Tunai'}
         </button>
       )}
 
@@ -158,7 +208,11 @@ export function CashPaymentCard({ order, onUpdated }: { order: SalesOrderSummary
             accept="image/*"
             capture="environment"
             className="hidden"
-            onChange={(e) => void pickPhoto(e.target.files?.[0])}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              void pickPhoto(file);
+            }}
           />
           {preview ? (
             <button type="button" onClick={() => fileRef.current?.click()} className="block w-full">
